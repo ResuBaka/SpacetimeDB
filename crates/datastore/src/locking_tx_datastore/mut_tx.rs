@@ -4140,9 +4140,6 @@ pub(super) fn insert<'a, const GENERATE: bool>(
             // The `tx_row_ref` was not previously present in insert tables,
             // but may still be a set-semantic conflict
             // or may violate a unique constraint with a row in the committed state.
-            // We'll check the set-semantic aspect in (1) and the constraint in (2).
-
-            // (1) Rule out a set-semantic conflict with the committed state.
             // SAFETY:
             // - `commit_table` and `tx_table` use the same schema
             //   because `tx_table` is derived from `commit_table`.
@@ -4151,13 +4148,12 @@ pub(super) fn insert<'a, const GENERATE: bool>(
                 // Reuse the new row's existing pins only for this lookup, so
                 // the temporary table borrow ends before cleanup or mutation.
                 let row = unsafe { tx_table.get_row_ref_from_pinned_unchecked(tx_pinned_row.clone()) };
-                unsafe { Table::find_same_row(commit_table, &row, tx_row_hash) }
+                unsafe { commit_table.check_insert_constraints(&row, tx_row_hash, |ptr| delete_table.contains(ptr)) }
             };
             let commit_ptr = match existing_row {
-                Ok((_, commit_ptr)) => commit_ptr,
+                Ok(commit_ptr) => commit_ptr,
                 Err(error) => {
-                    // Lookup can fault after confirmation has indexed and counted
-                    // the new row. Restore tx state before propagating the error.
+                    // Roll back the confirmed insert on a fault or constraint violation.
                     // SAFETY: Lookup did not delete this row; tx_pinned_row
                     // still retains its page and blob pins, so cleanup cannot fault.
                     unsafe { tx_table.delete_unchecked(tx_blob_store, tx_pinned_row) };
@@ -4197,7 +4193,7 @@ pub(super) fn insert<'a, const GENERATE: bool>(
 
                 // Loading the existing row can fault on its blobs. Finish this
                 // before undeleting it, so an error preserves any prior deletion.
-                // SAFETY: `find_same_row` found a live row in `commit_table`.
+                // SAFETY: The constraint check found a live row in `commit_table`.
                 let row_ref = unsafe { commit_table.get_row_ref_unchecked(commit_blob_store, commit_ptr) }?;
 
                 // It's possible that `row` appears in the committed state,
@@ -4206,28 +4202,6 @@ pub(super) fn insert<'a, const GENERATE: bool>(
                 delete_table.remove(commit_ptr);
 
                 return ok(RowRefInsertion::Existed(row_ref));
-            }
-
-            // Pacify the borrow checker.
-            // SAFETY: `tx_pinned_row` is still correct for `tx_table` per (PC.INS.1).
-            // as there haven't been any interleaving `&mut` calls that could invalidate the pointer.
-            let tx_row_ref = unsafe { tx_table.get_row_ref_from_pinned_unchecked(tx_pinned_row.clone()) };
-
-            // (2) The `tx_row_ref` did not violate a unique constraint *within* the `tx_table`,
-            // but it could do so wrt., `commit_table`,
-            // assuming the conflicting row hasn't been deleted since.
-            // Ensure that it doesn't, or roll back the insertion.
-            let is_deleted = |commit_ptr| delete_table.contains(commit_ptr);
-            // SAFETY: `commit_table.row_layout() == tx_row_ref.row_layout()` holds
-            // as the `tx_table` is derived from `commit_table`.
-            let res = unsafe { commit_table.check_unique_constraints(&tx_row_ref, |ixs| ixs, is_deleted) };
-            drop(tx_row_ref);
-            if let Err(e) = res {
-                // There was a constraint violation, so undo the insertion.
-                // SAFETY: Constraint checking did not delete the confirmed row;
-                // its page and blob pins remain held by tx_pinned_row.
-                unsafe { tx_table.delete_unchecked(tx_blob_store, tx_pinned_row) };
-                return Err(IndexError::from(e).into());
             }
 
             // SAFETY: `tx_pinned_row` is still correct for `tx_table` per (PC.INS.1).

@@ -31,8 +31,6 @@ fn zstd_roundtrip_and_truncation() {
         equivalent(&wire[..end]);
         assert!(streaming(&wire[..end]).is_err());
     }
-    // No protocol change: real SDK entry points must still reject tag 3.
-    assert!(spacetimedb_sdk::unstable::streaming_decompression::streaming(&wire).is_err());
 }
 
 #[test]

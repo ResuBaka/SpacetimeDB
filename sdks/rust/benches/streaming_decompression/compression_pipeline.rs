@@ -207,7 +207,7 @@ fn encode_frame(uncompressed_frame: &Arc<Vec<u8>>, setting: Setting) -> io::Resu
         Codec::None => SERVER_MSG_COMPRESSION_TAG_NONE,
         Codec::Brotli => SERVER_MSG_COMPRESSION_TAG_BROTLI,
         Codec::Gzip => SERVER_MSG_COMPRESSION_TAG_GZIP,
-        Codec::Zstd => experimental_zstd::EXPERIMENTAL_TAG,
+        Codec::Zstd => SERVER_MSG_COMPRESSION_TAG_ZSTD,
         Codec::Lz4 => experimental_lz4::EXPERIMENTAL_TAG,
     };
     // Write the tag first, like the server; no extra compressed-payload copy.

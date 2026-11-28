@@ -110,7 +110,7 @@ fn main() {
             calls as f64 / iterations as f64,
             peak as f64 / 1048576.0
         );
-        if wire.first() == Some(&experimental_zstd::EXPERIMENTAL_TAG) {
+        if wire.first() == Some(&experimental_zstd::SERVER_MSG_COMPRESSION_TAG_ZSTD) {
             println!("  zstd: heap/allocations above exclude native C allocations; RSS includes them");
         }
         return;
@@ -162,7 +162,7 @@ fn main() {
         for tag in 0..=experimental_lz4::EXPERIMENTAL_TAG {
             let wire = if tag == experimental_lz4::EXPERIMENTAL_TAG {
                 experimental_lz4::compress(&spacetimedb_sats::bsatn::to_vec(&fixture::message(size, snapshot)).unwrap())
-            } else if tag == experimental_zstd::EXPERIMENTAL_TAG {
+            } else if tag == experimental_zstd::SERVER_MSG_COMPRESSION_TAG_ZSTD {
                 experimental_zstd::compress(
                     &spacetimedb_sats::bsatn::to_vec(&fixture::message(size, snapshot)).unwrap(),
                 )

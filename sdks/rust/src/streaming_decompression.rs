@@ -28,6 +28,26 @@ pub(crate) fn decode(raw: &[u8]) -> Result<ServerMessage, WsError> {
                 decode_reader(gzip, "gzip")
             }
         }
+        [SERVER_MSG_COMPRESSION_TAG_ZSTD, bytes @ ..] => {
+            let decompress_error = |source| WsError::Decompress {
+                scheme: "zstd",
+                source: Arc::new(source),
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let reader = zstd::stream::read::Decoder::with_buffer(bytes).map_err(decompress_error)?;
+                decode_reader(reader, "zstd")
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mut reader = ruzstd::decoding::StreamingDecoder::new(bytes)
+                    .map_err(io::Error::other)
+                    .map_err(decompress_error)?;
+                let result = decode_reader(&mut reader, "zstd");
+                crate::compression::verify_zstd_checksum(&reader.decoder).map_err(decompress_error)?;
+                result
+            }
+        }
         [scheme, ..] => Err(WsError::UnknownCompressionScheme { scheme: *scheme }),
     }
 }

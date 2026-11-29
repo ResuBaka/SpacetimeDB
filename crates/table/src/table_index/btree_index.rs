@@ -117,6 +117,25 @@ impl<K: Ord + KeySize> Index for BTreeIndex<K> {
 }
 
 impl<K: KeySize + Ord> BTreeIndex<K> {
+    /// Remove the pointer and, when it was the last one, its key in one tree search.
+    pub(super) fn delete_copy_key(&mut self, key: K, ptr: RowPointer) -> bool
+    where
+        K: Copy,
+    {
+        let std::collections::btree_map::Entry::Occupied(mut entry) = self.map.entry(key) else {
+            return false;
+        };
+        let (deleted, empty) = entry.get_mut().delete(ptr);
+        if empty {
+            entry.remove();
+        }
+        if deleted {
+            self.num_rows -= 1;
+            self.num_key_bytes.sub_from_key_bytes(&key);
+        }
+        deleted
+    }
+
     /// See [`Index::delete`].
     ///
     /// This version has relaxed bounds

@@ -160,6 +160,7 @@ table_iter! {
         BTreeAV(<BTreeIndex<AlgebraicValue> as Index>::Iter<'a>),
         BTreeBytesKey8(<BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_8_B>> as Index>::Iter<'a>),
         BTreeBytesKey16(<BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_16_B>> as Index>::Iter<'a>),
+        BTreeFixed16(<BTreeIndex<[u8; 16]> as Index>::Iter<'a>),
         BTreeBytesKey32(<BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_32_B>> as Index>::Iter<'a>),
         BTreeBytesKey64(<BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_64_B>> as Index>::Iter<'a>),
         BTreeBytesKey128(<BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_128_B>> as Index>::Iter<'a>),
@@ -185,6 +186,7 @@ table_iter! {
         UniqueBTreeAV(<UniqueBTreeIndex<AlgebraicValue> as Index>::Iter<'a>),
         UniqueBTreeBytesKey8(<UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_8_B>> as Index>::Iter<'a>),
         UniqueBTreeBytesKey16(<UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_16_B>> as Index>::Iter<'a>),
+        UniqueBTreeFixed16(<UniqueBTreeIndex<[u8; 16]> as Index>::Iter<'a>),
         UniqueBTreeBytesKey32(<UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_32_B>> as Index>::Iter<'a>),
         UniqueBTreeBytesKey64(<UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_64_B>> as Index>::Iter<'a>),
         UniqueBTreeBytesKey128(<UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_128_B>> as Index>::Iter<'a>),
@@ -274,6 +276,7 @@ table_iter! {
         BTreeAV(BTreeIndexRangeIter<'a, AlgebraicValue>),
         BTreeBytesKey8(BTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_8_B>>),
         BTreeBytesKey16(BTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_16_B>>),
+        BTreeFixed16(BTreeIndexRangeIter<'a, [u8; 16]>),
         BTreeBytesKey32(BTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_32_B>>),
         BTreeBytesKey64(BTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_64_B>>),
         BTreeBytesKey128(BTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_128_B>>),
@@ -299,6 +302,7 @@ table_iter! {
         UniqueBTreeAV(UniqueBTreeIndexRangeIter<'a, AlgebraicValue>),
         UniqueBTreeBytesKey8(UniqueBTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_8_B>>),
         UniqueBTreeBytesKey16(UniqueBTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_16_B>>),
+        UniqueBTreeFixed16(UniqueBTreeIndexRangeIter<'a, [u8; 16]>),
         UniqueBTreeBytesKey32(UniqueBTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_32_B>>),
         UniqueBTreeBytesKey64(UniqueBTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_64_B>>),
         UniqueBTreeBytesKey128(UniqueBTreeIndexRangeIter<'a, RangeCompatBytesKey<BYTES_KEY_SIZE_128_B>>),
@@ -455,6 +459,7 @@ enum TypedIndexKey<'a> {
     BytesKey8B(RangeCompatBytesKey<BYTES_KEY_SIZE_8_B>),
     BytesKey8H(BytesKey<BYTES_KEY_SIZE_8_H>),
     BytesKey16(RangeCompatBytesKey<BYTES_KEY_SIZE_16_B>),
+    Fixed16(RangeCompatBytesKey<16>),
     BytesKey24(BytesKey<BYTES_KEY_SIZE_24_H>),
     BytesKey32(RangeCompatBytesKey<BYTES_KEY_SIZE_32_B>),
     BytesKey56(BytesKey<BYTES_KEY_SIZE_56_H>),
@@ -524,6 +529,9 @@ impl<'a> TypedIndexKey<'a> {
             }
             (av, BTreeBytesKey16(_) | UniqueBTreeBytesKey16(_)) => {
                 Self::BytesKey16(RangeCompatBytesKey::from_algebraic_value(av, key_type))
+            }
+            (av, BTreeFixed16(_) | UniqueBTreeFixed16(_)) => {
+                Self::Fixed16(RangeCompatBytesKey::from_algebraic_value(av, key_type))
             }
             (av, BTreeBytesKey32(_) | UniqueBTreeBytesKey32(_)) => {
                 Self::BytesKey32(RangeCompatBytesKey::from_algebraic_value(av, key_type))
@@ -598,6 +606,7 @@ impl<'a> TypedIndexKey<'a> {
             BTreeBytesKey16(_) | UniqueBTreeBytesKey16(_) => {
                 RangeCompatBytesKey::from_bsatn(ty, bytes).map(Self::BytesKey16)
             }
+            BTreeFixed16(_) | UniqueBTreeFixed16(_) => RangeCompatBytesKey::from_bsatn(ty, bytes).map(Self::Fixed16),
             BTreeBytesKey32(_) | UniqueBTreeBytesKey32(_) => {
                 RangeCompatBytesKey::from_bsatn(ty, bytes).map(Self::BytesKey32)
             }
@@ -712,6 +721,9 @@ impl<'a> TypedIndexKey<'a> {
             BTreeBytesKey16(_) | UniqueBTreeBytesKey16(_) => {
                 Self::BytesKey16(unsafe { RangeCompatBytesKey::from_row_ref(cols, row_ref, key_type) })
             }
+            BTreeFixed16(_) | UniqueBTreeFixed16(_) => {
+                Self::Fixed16(unsafe { RangeCompatBytesKey::from_row_ref(cols, row_ref, key_type) })
+            }
             BTreeBytesKey32(_) | UniqueBTreeBytesKey32(_) => {
                 Self::BytesKey32(unsafe { RangeCompatBytesKey::from_row_ref(cols, row_ref, key_type) })
             }
@@ -761,6 +773,7 @@ impl<'a> TypedIndexKey<'a> {
             Self::BytesKey8B(x) => TypedIndexKey::BytesKey8B(*x),
             Self::BytesKey8H(x) => TypedIndexKey::BytesKey8H(*x),
             Self::BytesKey16(x) => TypedIndexKey::BytesKey16(*x),
+            Self::Fixed16(x) => TypedIndexKey::Fixed16(*x),
             Self::BytesKey24(x) => TypedIndexKey::BytesKey24(*x),
             Self::BytesKey32(x) => TypedIndexKey::BytesKey32(*x),
             Self::BytesKey56(x) => TypedIndexKey::BytesKey56(*x),
@@ -794,6 +807,7 @@ impl<'a> TypedIndexKey<'a> {
             Self::BytesKey8B(x) => x.decode_algebraic_value(key_type),
             Self::BytesKey8H(x) => x.decode_algebraic_value(key_type),
             Self::BytesKey16(x) => x.decode_algebraic_value(key_type),
+            Self::Fixed16(x) => x.decode_algebraic_value(key_type),
             Self::BytesKey24(x) => x.decode_algebraic_value(key_type),
             Self::BytesKey32(x) => x.decode_algebraic_value(key_type),
             Self::BytesKey56(x) => x.decode_algebraic_value(key_type),
@@ -833,6 +847,7 @@ enum TypedIndex {
     BTreeAV(BTreeIndex<AlgebraicValue>),
     BTreeBytesKey8(BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_8_B>>),
     BTreeBytesKey16(BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_16_B>>),
+    BTreeFixed16(BTreeIndex<[u8; 16]>),
     BTreeBytesKey32(BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_32_B>>),
     BTreeBytesKey64(BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_64_B>>),
     BTreeBytesKey128(BTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_128_B>>),
@@ -884,6 +899,7 @@ enum TypedIndex {
     UniqueBTreeAV(UniqueBTreeIndex<AlgebraicValue>),
     UniqueBTreeBytesKey8(UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_8_B>>),
     UniqueBTreeBytesKey16(UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_16_B>>),
+    UniqueBTreeFixed16(UniqueBTreeIndex<[u8; 16]>),
     UniqueBTreeBytesKey32(UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_32_B>>),
     UniqueBTreeBytesKey64(UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_64_B>>),
     UniqueBTreeBytesKey128(UniqueBTreeIndex<RangeCompatBytesKey<BYTES_KEY_SIZE_128_B>>),
@@ -946,6 +962,7 @@ macro_rules! same_for_all_types {
             Self::BTreeAV($this) => $body,
             Self::BTreeBytesKey8($this) => $body,
             Self::BTreeBytesKey16($this) => $body,
+            Self::BTreeFixed16($this) => $body,
             Self::BTreeBytesKey32($this) => $body,
             Self::BTreeBytesKey64($this) => $body,
             Self::BTreeBytesKey128($this) => $body,
@@ -993,6 +1010,7 @@ macro_rules! same_for_all_types {
             Self::UniqueBTreeAV($this) => $body,
             Self::UniqueBTreeBytesKey8($this) => $body,
             Self::UniqueBTreeBytesKey16($this) => $body,
+            Self::UniqueBTreeFixed16($this) => $body,
             Self::UniqueBTreeBytesKey32($this) => $body,
             Self::UniqueBTreeBytesKey64($this) => $body,
             Self::UniqueBTreeBytesKey128($this) => $body,
@@ -1144,6 +1162,19 @@ impl TypedIndex {
     /// Returns a new btree index with key being of `key_type`.
     fn new_btree_index(key_type: &AlgebraicType, is_unique: bool) -> Self {
         use TypedIndex::*;
+
+        // The size reported for a sum is only an upper bound. Only omit the
+        // stored length for products of scalars with an exact encoded width.
+        if let AlgebraicType::Product(product) = key_type
+            && product.elements.iter().all(|e| e.algebraic_type.is_scalar())
+            && required_bytes_key_size(key_type, true) == Some(16)
+        {
+            return if is_unique {
+                UniqueBTreeFixed16(<_>::default())
+            } else {
+                BTreeFixed16(<_>::default())
+            };
+        }
 
         // If the index is on a single column of a primitive type, string, or plain enum,
         // use a homogeneous map with a native key type.
@@ -1302,10 +1333,10 @@ impl TypedIndex {
             BTreeBool(_) | BTreeU8(_) | BTreeSumTag(_) | BTreeI8(_) | BTreeU16(_) | BTreeI16(_) | BTreeU32(_)
             | BTreeI32(_) | BTreeU64(_) | BTreeI64(_) | BTreeU128(_) | BTreeI128(_) | BTreeU256(_) | BTreeI256(_)
             | BTreeF32(_) | BTreeF64(_) | BTreeString(_) | BTreeAV(_) | BTreeBytesKey8(_) | BTreeBytesKey16(_)
-            | BTreeBytesKey32(_) | BTreeBytesKey64(_) | BTreeBytesKey128(_) | HashBool(_) | HashU8(_)
-            | HashSumTag(_) | HashI8(_) | HashU16(_) | HashI16(_) | HashU32(_) | HashI32(_) | HashU64(_)
-            | HashI64(_) | HashU128(_) | HashI128(_) | HashU256(_) | HashI256(_) | HashF32(_) | HashF64(_)
-            | HashString(_) | HashAV(_) | HashBytesKey8(_) | HashBytesKey24(_) | HashBytesKey56(_)
+            | BTreeFixed16(_) | BTreeBytesKey32(_) | BTreeBytesKey64(_) | BTreeBytesKey128(_) | HashBool(_)
+            | HashU8(_) | HashSumTag(_) | HashI8(_) | HashU16(_) | HashI16(_) | HashU32(_) | HashI32(_)
+            | HashU64(_) | HashI64(_) | HashU128(_) | HashI128(_) | HashU256(_) | HashI256(_) | HashF32(_)
+            | HashF64(_) | HashString(_) | HashAV(_) | HashBytesKey8(_) | HashBytesKey24(_) | HashBytesKey56(_)
             | HashBytesKey120(_) => false,
             UniqueBTreeBool(_)
             | UniqueBTreeU8(_)
@@ -1327,6 +1358,7 @@ impl TypedIndex {
             | UniqueBTreeAV(_)
             | UniqueBTreeBytesKey8(_)
             | UniqueBTreeBytesKey16(_)
+            | UniqueBTreeFixed16(_)
             | UniqueBTreeBytesKey32(_)
             | UniqueBTreeBytesKey64(_)
             | UniqueBTreeBytesKey128(_)
@@ -1422,6 +1454,7 @@ impl TypedIndex {
             (BTreeAV(i), AV(k)) => (i.insert(k.into_owned(), ptr), None),
             (BTreeBytesKey8(i), BytesKey8B(k)) => (i.insert(k, ptr), None),
             (BTreeBytesKey16(i), BytesKey16(k)) => (i.insert(k, ptr), None),
+            (BTreeFixed16(i), Fixed16(k)) => (i.insert(k.into_full_key(), ptr), None),
             (BTreeBytesKey32(i), BytesKey32(k)) => (i.insert(k, ptr), None),
             (BTreeBytesKey64(i), BytesKey64(k)) => (i.insert(k, ptr), None),
             (BTreeBytesKey128(i), BytesKey128(k)) => (i.insert(k, ptr), None),
@@ -1467,6 +1500,7 @@ impl TypedIndex {
             (UniqueBTreeAV(i), AV(k)) => (i.insert(k.into_owned(), ptr), None),
             (UniqueBTreeBytesKey8(i), BytesKey8B(k)) => (i.insert(k, ptr), None),
             (UniqueBTreeBytesKey16(i), BytesKey16(k)) => (i.insert(k, ptr), None),
+            (UniqueBTreeFixed16(i), Fixed16(k)) => (i.insert(k.into_full_key(), ptr), None),
             (UniqueBTreeBytesKey32(i), BytesKey32(k)) => (i.insert(k, ptr), None),
             (UniqueBTreeBytesKey64(i), BytesKey64(k)) => (i.insert(k, ptr), None),
             (UniqueBTreeBytesKey128(i), BytesKey128(k)) => (i.insert(k, ptr), None),
@@ -1525,9 +1559,9 @@ impl TypedIndex {
             (BTreeI8(i), I8(k)) => i.delete(k, ptr),
             (BTreeU16(i), U16(k)) => i.delete(k, ptr),
             (BTreeI16(i), I16(k)) => i.delete(k, ptr),
-            (BTreeU32(i), U32(k)) => i.delete(k, ptr),
+            (BTreeU32(i), U32(k)) => i.delete_copy_key(*k, ptr),
             (BTreeI32(i), I32(k)) => i.delete(k, ptr),
-            (BTreeU64(i), U64(k)) => i.delete(k, ptr),
+            (BTreeU64(i), U64(k)) => i.delete_copy_key(*k, ptr),
             (BTreeI64(i), I64(k)) => i.delete(k, ptr),
             (BTreeU128(i), U128(k)) => i.delete(k, ptr),
             (BTreeI128(i), I128(k)) => i.delete(k, ptr),
@@ -1537,9 +1571,10 @@ impl TypedIndex {
             (BTreeF64(i), F64(k)) => i.delete(k, ptr),
             (BTreeString(i), String(k)) => i.delete(k.borrow(), ptr),
             (BTreeAV(i), AV(k)) => i.delete(k.borrow(), ptr),
+            (BTreeFixed16(i), Fixed16(k)) => i.delete(&k.into_full_key(), ptr),
             (BTreeBytesKey8(i), BytesKey8B(k)) => i.delete(k, ptr),
             (BTreeBytesKey16(i), BytesKey16(k)) => i.delete(k, ptr),
-            (BTreeBytesKey32(i), BytesKey32(k)) => i.delete(k, ptr),
+            (BTreeBytesKey32(i), BytesKey32(k)) => i.delete_copy_key(*k, ptr),
             (BTreeBytesKey64(i), BytesKey64(k)) => i.delete(k, ptr),
             (BTreeBytesKey128(i), BytesKey128(k)) => i.delete(k, ptr),
             (HashBool(i), Bool(k)) => i.delete(k, ptr),
@@ -1584,6 +1619,7 @@ impl TypedIndex {
             (UniqueBTreeAV(i), AV(k)) => i.delete(k.borrow(), ptr),
             (UniqueBTreeBytesKey8(i), BytesKey8B(k)) => i.delete(k, ptr),
             (UniqueBTreeBytesKey16(i), BytesKey16(k)) => i.delete(k, ptr),
+            (UniqueBTreeFixed16(i), Fixed16(k)) => i.delete(&k.into_full_key(), ptr),
             (UniqueBTreeBytesKey32(i), BytesKey32(k)) => i.delete(k, ptr),
             (UniqueBTreeBytesKey64(i), BytesKey64(k)) => i.delete(k, ptr),
             (UniqueBTreeBytesKey128(i), BytesKey128(k)) => i.delete(k, ptr),
@@ -1643,6 +1679,7 @@ impl TypedIndex {
             (BTreeAV(this), AV(key)) => this.seek_point(key.borrow()).into(),
             (BTreeBytesKey8(this), BytesKey8B(key)) => this.seek_point(key).into(),
             (BTreeBytesKey16(this), BytesKey16(key)) => this.seek_point(key).into(),
+            (BTreeFixed16(this), Fixed16(key)) => this.seek_point(&**key).into(),
             (BTreeBytesKey32(this), BytesKey32(key)) => this.seek_point(key).into(),
             (BTreeBytesKey64(this), BytesKey64(key)) => this.seek_point(key).into(),
             (BTreeBytesKey128(this), BytesKey128(key)) => this.seek_point(key).into(),
@@ -1688,6 +1725,7 @@ impl TypedIndex {
             (UniqueBTreeAV(this), AV(key)) => this.seek_point(key.borrow()).into(),
             (UniqueBTreeBytesKey8(this), BytesKey8B(key)) => this.seek_point(key).into(),
             (UniqueBTreeBytesKey16(this), BytesKey16(key)) => this.seek_point(key).into(),
+            (UniqueBTreeFixed16(this), Fixed16(key)) => this.seek_point(&**key).into(),
             (UniqueBTreeBytesKey32(this), BytesKey32(key)) => this.seek_point(key).into(),
             (UniqueBTreeBytesKey64(this), BytesKey64(key)) => this.seek_point(key).into(),
             (UniqueBTreeBytesKey128(this), BytesKey128(key)) => this.seek_point(key).into(),
@@ -1785,6 +1823,9 @@ impl TypedIndex {
             Self::BTreeAV(this) => this.seek_range(&map(range, |k| k.as_av().map(|s| s.borrow()))).into(),
             Self::BTreeBytesKey8(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key8_b)).into(),
             Self::BTreeBytesKey16(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key16)).into(),
+            Self::BTreeFixed16(this) => this
+                .seek_range(&map(range, |k| k.as_fixed16().map(Deref::deref)))
+                .into(),
             Self::BTreeBytesKey32(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key32)).into(),
             Self::BTreeBytesKey64(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key64)).into(),
             Self::BTreeBytesKey128(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key128)).into(),
@@ -1811,6 +1852,9 @@ impl TypedIndex {
             Self::UniqueBTreeAV(this) => this.seek_range(&map(range, |k| k.as_av().map(|s| s.borrow()))).into(),
             Self::UniqueBTreeBytesKey8(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key8_b)).into(),
             Self::UniqueBTreeBytesKey16(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key16)).into(),
+            Self::UniqueBTreeFixed16(this) => this
+                .seek_range(&map(range, |k| k.as_fixed16().map(Deref::deref)))
+                .into(),
             Self::UniqueBTreeBytesKey32(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key32)).into(),
             Self::UniqueBTreeBytesKey64(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key64)).into(),
             Self::UniqueBTreeBytesKey128(this) => this.seek_range(&map(range, TypedIndexKey::as_bytes_key128)).into(),
@@ -1884,6 +1928,8 @@ impl TypedIndex {
             BTreeBytesKey16 <=> UniqueBTreeBytesKey16
                 : |k: &RangeCompatBytesKey<BYTES_KEY_SIZE_16_B>, ty: &AlgebraicType|
                     TypedIndexKey::BytesKey16(*k).into_algebraic_value(ty),
+            BTreeFixed16 <=> UniqueBTreeFixed16
+                : |k: &[u8; 16], ty: &AlgebraicType| RangeCompatBytesKey::from_full_key(*k).decode_algebraic_value(ty),
             BTreeBytesKey32 <=> UniqueBTreeBytesKey32
                 : |k: &RangeCompatBytesKey<BYTES_KEY_SIZE_32_B>, ty: &AlgebraicType|
                     TypedIndexKey::BytesKey32(*k).into_algebraic_value(ty),
@@ -2124,6 +2170,7 @@ impl TableIndex {
             match &self.idx {
                 BTreeBytesKey8(_) | UniqueBTreeBytesKey8(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey8B),
                 BTreeBytesKey16(_) | UniqueBTreeBytesKey16(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey16),
+                BTreeFixed16(_) | UniqueBTreeFixed16(_) => bounds_for_bytes_key!(TypedIndexKey::Fixed16),
                 BTreeBytesKey32(_) | UniqueBTreeBytesKey32(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey32),
                 BTreeBytesKey64(_) | UniqueBTreeBytesKey64(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey64),
                 BTreeBytesKey128(_) | UniqueBTreeBytesKey128(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey128),
@@ -2245,6 +2292,7 @@ impl TableIndex {
             match &self.idx {
                 BTreeBytesKey8(_) | UniqueBTreeBytesKey8(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey8B),
                 BTreeBytesKey16(_) | UniqueBTreeBytesKey16(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey16),
+                BTreeFixed16(_) | UniqueBTreeFixed16(_) => bounds_for_bytes_key!(TypedIndexKey::Fixed16),
                 BTreeBytesKey32(_) | UniqueBTreeBytesKey32(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey32),
                 BTreeBytesKey64(_) | UniqueBTreeBytesKey64(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey64),
                 BTreeBytesKey128(_) | UniqueBTreeBytesKey128(_) => bounds_for_bytes_key!(TypedIndexKey::BytesKey128),
@@ -2634,6 +2682,7 @@ impl TableIndex {
             | (BTreeAV(_), BTreeAV(_))
             | (BTreeBytesKey8(_), BTreeBytesKey8(_))
             | (BTreeBytesKey16(_), BTreeBytesKey16(_))
+            | (BTreeFixed16(_), BTreeFixed16(_))
             | (BTreeBytesKey32(_), BTreeBytesKey32(_))
             | (BTreeBytesKey64(_), BTreeBytesKey64(_))
             | (BTreeBytesKey128(_), BTreeBytesKey128(_))
@@ -2680,6 +2729,7 @@ impl TableIndex {
             (UniqueBTreeAV(idx), UniqueBTreeAV(other)) => idx.can_merge(other, ignore),
             (UniqueBTreeBytesKey8(idx), UniqueBTreeBytesKey8(other)) => idx.can_merge(other, ignore),
             (UniqueBTreeBytesKey16(idx), UniqueBTreeBytesKey16(other)) => idx.can_merge(other, ignore),
+            (UniqueBTreeFixed16(idx), UniqueBTreeFixed16(other)) => idx.can_merge(other, ignore),
             (UniqueBTreeBytesKey32(idx), UniqueBTreeBytesKey32(other)) => idx.can_merge(other, ignore),
             (UniqueBTreeBytesKey64(idx), UniqueBTreeBytesKey64(other)) => idx.can_merge(other, ignore),
             (UniqueBTreeBytesKey128(idx), UniqueBTreeBytesKey128(other)) => idx.can_merge(other, ignore),
@@ -2940,6 +2990,48 @@ mod test {
                 Greater => (b, c, a),
             },
             (Greater | Equal, Greater | Equal) => (c, b, a),
+        }
+    }
+
+    #[test]
+    fn fixed16_indexes_preserve_points_and_prefix_bounds() {
+        let ty = ProductType::from([AlgebraicType::I32, AlgebraicType::I32, AlgebraicType::U64]);
+        for unique in [false, true] {
+            let mut index = new_index(&ty, &[0, 1, 2].into(), unique, IndexKind::BTree);
+            assert!(matches!(
+                index.idx,
+                TypedIndex::BTreeFixed16(_) | TypedIndex::UniqueBTreeFixed16(_)
+            ));
+            let (mut table, blobs) = setup(ty.clone());
+            let mut ptrs = vec![];
+            for (x, z, chunk) in [
+                (i32::MIN, 0, 0),
+                (-1, -1, u64::MAX),
+                (-1, 0, 0),
+                (-1, 0, u64::MAX),
+                (0, i32::MIN, 0),
+            ] {
+                let row = product![x, z, chunk];
+                let (_, row_ref) = table.insert(&blobs, &row).unwrap();
+                // SAFETY: index and table share the row type.
+                unsafe { index.check_and_insert(&row_ref) }.unwrap();
+                ptrs.push(row_ref.pointer());
+                let point = AlgebraicValue::Product(row);
+                assert_eq!(seek_point(&index, &point).collect::<Vec<_>>(), [row_ref.pointer()]);
+                assert_eq!(
+                    index.key_into_algebraic_value(index.key_from_algebraic_value(&point)),
+                    point
+                );
+            }
+            assert_eq!(index.num_key_bytes(), 16 * ptrs.len() as u64);
+            assert_eq!(seek_range(&index, &[], &..).unwrap().collect::<Vec<_>>(), ptrs);
+            let prefix = [AlgebraicValue::I32(-1)];
+            let seek = |bounds| seek_range(&index, &prefix, &bounds).unwrap().collect::<Vec<_>>();
+            let zero = AlgebraicValue::I32(0);
+            assert_eq!(seek((Unbounded, Unbounded)), ptrs[1..4]);
+            assert_eq!(seek((Included(zero.clone()), Included(zero.clone()))), ptrs[2..4]);
+            assert_eq!(seek((Unbounded, Excluded(zero.clone()))), ptrs[1..2]);
+            assert!(seek((Excluded(zero), Unbounded)).is_empty());
         }
     }
 

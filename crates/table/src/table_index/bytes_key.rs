@@ -335,6 +335,17 @@ fn split_map_write_back<const N: usize>(slice: &mut [u8], map_bytes: impl FnOnce
 }
 
 impl<const N: usize> RangeCompatBytesKey<N> {
+    /// Full keys for fixed-width indexes omit the length in the tree. Bounds
+    /// keep it so a short prefix still compares before its extensions.
+    pub(super) fn into_full_key(self) -> [u8; N] {
+        assert_eq!(self.len(), N);
+        self.bytes
+    }
+
+    pub(super) fn from_full_key(bytes: [u8; N]) -> Self {
+        Self::new(N, bytes)
+    }
+
     fn new(length: usize, bytes: [u8; N]) -> Self {
         let length = length as _;
         Self { length, bytes }

@@ -126,6 +126,10 @@ impl_key_size_primitive!(
     F64,
 );
 
+impl KeySize for [u8; 16] {
+    type MemoStorage = ();
+}
+
 impl KeySize for str {
     type MemoStorage = u64;
     fn key_size_in_bytes(&self) -> usize {

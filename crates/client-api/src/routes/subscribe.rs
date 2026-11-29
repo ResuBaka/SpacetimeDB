@@ -2059,6 +2059,37 @@ impl FrameSource {
             Self::Scanning(mut snapshot) => Either::Right(stream! {
                 let mut remaining = snapshot.encoded_len;
                 let mut opcode = Data::Binary;
+                if snapshot.zstd {
+                    use bytes::BufMut;
+                    use std::io::Write;
+                    use spacetimedb::subscription::scan_snapshot::zstd;
+                    use spacetimedb_client_api_messages::websocket::common::SERVER_MSG_COMPRESSION_TAG_ZSTD;
+                    let mut pending = BytesMut::with_capacity(256 * 1024);
+                    pending.extend_from_slice(&[SERVER_MSG_COMPRESSION_TAG_ZSTD]);
+                    let mut encoder = zstd::stream::write::Encoder::new(pending.writer(), -2).unwrap();
+                    encoder.include_checksum(true).unwrap();
+                    let mut first = true;
+                    while remaining != 0 {
+                        let Ok(Some(chunk)) = snapshot.next_chunk().await else { yield Err(()); return };
+                        if chunk.is_empty() || chunk.len() > remaining { yield Err(()); return }
+                        remaining -= chunk.len();
+                        encoder.write_all(&chunk[usize::from(first)..]).unwrap(); // skip uncompressed tag once
+                        first = false;
+                        let output = encoder.get_mut().get_mut();
+                        while output.len() > LARGE_FRAME_SIZE {
+                            let payload = output.split_to(LARGE_FRAME_SIZE).freeze();
+                            yield Ok(Frame::message(payload, OpCode::Data(opcode), false));
+                            opcode = Data::Continue;
+                        }
+                    }
+                    let mut output = encoder.finish().unwrap().into_inner();
+                    while !output.is_empty() {
+                        let payload = output.split_to(output.len().min(LARGE_FRAME_SIZE)).freeze();
+                        yield Ok(Frame::message(payload, OpCode::Data(opcode), output.is_empty()));
+                        opcode = Data::Continue;
+                    }
+                    return;
+                }
                 while remaining != 0 {
                     let Ok(Some(mut chunk)) = snapshot.next_chunk().await else {
                         yield Err(());

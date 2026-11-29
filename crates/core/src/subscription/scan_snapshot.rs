@@ -13,6 +13,8 @@ use spacetimedb_sats::raw_identifier::RawIdentifier;
 use std::{sync::Arc, time::Instant};
 use tokio::sync::{mpsc, oneshot, Semaphore, SemaphorePermit};
 
+pub use zstd;
+
 const MIB: usize = 1024 * 1024;
 const CHUNK: usize = 256 * 1024; // Multiple of the large websocket frame size.
 const QUEUE_CHUNKS: usize = 4;
@@ -24,6 +26,7 @@ static IN_FLIGHT_MIB: Semaphore = Semaphore::const_new(512);
 pub struct ScanSnapshot {
     pub rows: usize,
     pub encoded_len: usize,
+    pub zstd: bool,
     chunks: mpsc::Receiver<Bytes>,
     remainder: Option<oneshot::Receiver<Vec<Bytes>>>,
     tail: std::vec::IntoIter<Bytes>,
@@ -56,7 +59,7 @@ pub(super) fn try_stream(
 ) -> Option<(ExecutionMetrics, QueryMetrics)> {
     if !matches!(sender.config.version, WsVersion::V2 | WsVersion::V3)
         || !matches!(sender.config.protocol, Protocol::Binary)
-        || sender.config.compression != common::Compression::None
+        || !matches!(sender.config.compression, common::Compression::None | common::Compression::Zstd)
     {
         return None;
     }
@@ -94,6 +97,7 @@ pub(super) fn try_stream(
     let (chunks, rx) = mpsc::channel(QUEUE_CHUNKS);
     let (finish, remainder) = oneshot::channel();
     let stream = ScanSnapshot {
+        zstd: sender.config.compression == common::Compression::Zstd,
         rows,
         encoded_len,
         chunks: rx,
@@ -247,6 +251,7 @@ mod tests {
         let mut input = ScanSnapshot {
             rows: 0,
             encoded_len: 3,
+            zstd: false,
             chunks,
             remainder: Some(remainder),
             tail: Default::default(),

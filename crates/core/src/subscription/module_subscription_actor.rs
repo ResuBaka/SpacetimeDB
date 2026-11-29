@@ -44,6 +44,7 @@ use spacetimedb_physical_plan::plan::ProjectPlan;
 use spacetimedb_query::estimation::{check_row_limit, estimate_rows_scanned};
 use spacetimedb_schema::def::RawModuleDefVersion;
 use spacetimedb_table::static_assert_size;
+use std::ops::ControlFlow;
 use std::{
     ops::Range,
     sync::{
@@ -1498,7 +1499,10 @@ impl ModuleSubscriptions {
             tx_offset,
             metrics,
             trapped,
-        } = self.subscribe_query_sets(instance, &sender, auth, &sets)?;
+        } = match self.subscribe_query_sets(instance, &sender, auth, &sets, Some(request_id))? {
+            ControlFlow::Continue(sets) => sets,
+            ControlFlow::Break((metrics, trapped)) => return Ok((Some(metrics), trapped)),
+        };
         let outcome = outcomes.into_iter().next().expect("one outcome for the set");
 
         let rows = match outcome {
@@ -1555,7 +1559,10 @@ impl ModuleSubscriptions {
             tx_offset,
             metrics,
             trapped,
-        } = self.subscribe_query_sets(instance, &sender, auth, &sets)?;
+        } = self
+            .subscribe_query_sets(instance, &sender, auth, &sets, None)?
+            .continue_value()
+            .expect("batch responses are always buffered");
 
         let results = sets
             .iter()
@@ -1590,7 +1597,8 @@ impl ModuleSubscriptions {
         sender: &Arc<ClientConnectionSender>,
         auth: AuthCtx,
         sets: &[ws_v2::SubscribeSet],
-    ) -> Result<SubscribedQuerySets<impl FnOnce(TxId)>, DBError> {
+        single_request_id: Option<u32>,
+    ) -> Result<ControlFlow<(ExecutionMetrics, bool), SubscribedQuerySets<impl FnOnce(TxId)>>, DBError> {
         let subscription_metrics = &self.metrics.subscribe;
 
         let num_queries: usize = sets.iter().map(|set| set.query_strings.len()).sum();
@@ -1670,13 +1678,13 @@ impl ModuleSubscriptions {
             // No update can concern a set which is not registered,
             // so the caller's response needs no transaction to order it.
             // The mutable transaction is committed when `mut_tx` is dropped.
-            return Ok(SubscribedQuerySets {
+            return Ok(ControlFlow::Continue(SubscribedQuerySets {
                 outcomes,
                 tx: None,
                 tx_offset: None,
                 metrics: ExecutionMetrics::default(),
                 trapped: false,
-            });
+            }));
         }
 
         let mut_tx = ScopeGuard::<MutTxId, _>::into_inner(mut_tx);
@@ -1697,6 +1705,23 @@ impl ModuleSubscriptions {
                 continue;
             }
 
+            // A batch has its own envelope, even if it contains just one set.
+            if let Some(request_id) = single_request_id
+                && let Some((metrics, qm)) = super::scan_snapshot::try_stream(
+                    &self.relational_db.database_identity(),
+                    &tx,
+                    queries,
+                    request_id,
+                    sets[index].query_set_id,
+                    sender,
+                    &self.broadcast_queue,
+                )
+            {
+                tx.metrics.merge(metrics);
+                record_query_metrics(&self.relational_db.database_identity(), vec![qm]);
+                subscription_metrics.num_queries_evaluated.inc();
+                return Ok(ControlFlow::Break((metrics, trapped)));
+            }
             let Ok((update, metrics)) = self.evaluate_queries(sender.clone(), queries, &tx, TableUpdateType::Subscribe)
             else {
                 self.remove_failed_subscription(subscription_metrics, sender.id, failed_subscription)?;
@@ -1719,13 +1744,13 @@ impl ModuleSubscriptions {
             outcomes[index] = ws_v2::SubscribeSetOutcome::Applied(rows);
         }
 
-        Ok(SubscribedQuerySets {
+        Ok(ControlFlow::Continue(SubscribedQuerySets {
             outcomes,
             tx: Some(tx),
             tx_offset: Some(tx_offset),
             metrics: total_metrics,
             trapped,
-        })
+        }))
     }
 
     fn add_multi_subscription_inner<I: WasmInstance>(

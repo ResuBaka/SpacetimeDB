@@ -440,7 +440,11 @@ impl ClientConnectionSender {
         debug_assert!(
             matches!(
                 (&self.config.version, &message),
-                (WsVersion::V1, OutboundMessage::V1(_)) | (WsVersion::V2 | WsVersion::V3, OutboundMessage::V2(_))
+                (WsVersion::V1, OutboundMessage::V1(_))
+                    | (
+                        WsVersion::V2 | WsVersion::V3,
+                        OutboundMessage::V2(_) | OutboundMessage::Snapshot(_)
+                    )
             ),
             "attempted to send message variant that does not match client websocket version"
         );

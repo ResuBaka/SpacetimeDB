@@ -300,12 +300,14 @@ impl ToProtocol for SerializableMessage {
 pub enum OutboundMessage {
     V1(SerializableMessage),
     V2(ws_v2::ServerMessage),
+    Snapshot(Box<crate::subscription::scan_snapshot::ScanSnapshot>),
 }
 
 impl OutboundMessage {
     pub fn num_rows(&self) -> Option<usize> {
         match self {
             Self::V1(message) => message.num_rows(),
+            Self::Snapshot(stream) => Some(stream.rows),
             Self::V2(message) => v2_message_num_rows(message),
         }
     }
@@ -313,6 +315,7 @@ impl OutboundMessage {
     pub fn workload(&self) -> Option<WorkloadType> {
         match self {
             Self::V1(message) => message.workload(),
+            Self::Snapshot(_) => Some(WorkloadType::Subscribe),
             Self::V2(message) => match message {
                 ws_v2::ServerMessage::InitialConnection(_) => None,
                 ws_v2::ServerMessage::SubscribeApplied(_) => Some(WorkloadType::Subscribe),

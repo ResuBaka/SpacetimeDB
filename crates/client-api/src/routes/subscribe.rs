@@ -1,3 +1,5 @@
+mod snapshot;
+
 use std::fmt::Display;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -13,11 +15,11 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::Extension;
 use axum_extra::TypedHeader;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use bytestring::ByteString;
 use crossbeam_queue::ArrayQueue;
 use derive_more::From;
-use futures::{pin_mut, Sink, SinkExt, Stream, StreamExt};
+use futures::{pin_mut, FutureExt, Sink, SinkExt, Stream, StreamExt};
 use http::{HeaderValue, StatusCode};
 use prometheus::{Histogram, IntGauge};
 use scopeguard::defer;
@@ -1309,7 +1311,7 @@ async fn ws_send_loop_inner<T, U, Encoder>(
     mut ws: impl Sink<WsMessage, Error: Display> + Unpin,
     mut messages: impl Receiver<T>,
     mut unordered: mpsc::UnboundedReceiver<UnorderedWsMessage>,
-    encoder: impl FnOnce(mpsc::UnboundedReceiver<U>, mpsc::UnboundedSender<Frame>) -> Encoder,
+    encoder: impl FnOnce(mpsc::UnboundedReceiver<U>, mpsc::UnboundedSender<FrameSource>) -> Encoder,
 ) where
     T: Into<U>,
     U: From<MessageExecutionError>,
@@ -1325,12 +1327,15 @@ async fn ws_send_loop_inner<T, U, Encoder>(
     // This allows clients with slow connections to respond to `Ping`s, and
     // avoid timing out, while receiving large messages.
     //
-    // The default frame size is 4KiB, hence we write in batches of 32KiB.
+    // A batch holds up to 32 KiB normally, or 256 KiB for large payloads.
     const FRAME_BATCH_SIZE: usize = 8;
-    let mut frames_batch = Vec::with_capacity(FRAME_BATCH_SIZE);
     const MESSAGE_BATCH_SIZE: usize = ClientConnectionReceiver::DEFAULT_RECV_MANY_LIMIT;
     let mut message_batch = Vec::new();
     let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
+    // Queue messages, not thousands of individual frames. Only the socket task
+    // advances each iterator, so a slow sink does not run the fragmenter ahead.
+    let frames = futures::stream::poll_fn(move |cx| frames_rx.poll_recv(cx)).flat_map(FrameSource::frames);
+    pin_mut!(frames);
 
     let (encode_tx, encode_rx) = mpsc::unbounded_channel();
     // Spawn the encode task.
@@ -1371,7 +1376,7 @@ async fn ws_send_loop_inner<T, U, Encoder>(
                         // bit set. Ensures the client won't receive partial
                         // messages before we shut down.
                         log::trace!("draining outgoing frames");
-                        while let Ok(frame) = frames_rx.try_recv() {
+                        while let Some(Some(Ok(frame))) = frames.next().now_or_never() {
                             let eof = frame.header().is_final;
                             if let Err(e) = ws.feed(WsMessage::Frame(frame)).await {
                                 state.record_disconnect(ClientDisconnectCause::WebsocketSendError);
@@ -1435,15 +1440,22 @@ async fn ws_send_loop_inner<T, U, Encoder>(
             // which side initiated the close handshake.
             // Unsure if `tungstenite` will support us here, i.e. allows to keep
             // sending when the other side initiated the close.
-            n = frames_rx.recv_many(&mut frames_batch, FRAME_BATCH_SIZE), if !closed => {
-                log::trace!("sending batch of {n} frames");
-                for frame in frames_batch.drain(..n) {
+            Some(first) = frames.next(), if !closed => {
+                let mut next = Some(first);
+                for _ in 0..FRAME_BATCH_SIZE {
+                    let Some(frame) = next.take().or_else(|| frames.next().now_or_never().flatten()) else { break };
+                    let Ok(frame) = frame else {
+                        state.record_disconnect(ClientDisconnectCause::WebsocketSendError);
+                        break 'outer;
+                    };
                     if let Err(e) = ws.feed(WsMessage::Frame(frame)).await {
                         state.record_disconnect(ClientDisconnectCause::WebsocketSendError);
                         log::warn!("error sending frame: {e:#}");
                         break 'outer;
                     }
                 }
+                // Iterating within one large message does not poll the mpsc receiver.
+                tokio::task::consume_budget().await;
             },
 
             // Take on more work.
@@ -1515,6 +1527,7 @@ fn v2_outbound_message(message: OutboundWsMessage) -> Option<V2OutboundMessage> 
 
     let num_rows = message.num_rows();
     match message {
+        OutboundMessage::Snapshot(_) => unreachable!("handled as a frame source"),
         OutboundMessage::V2(message) => Some(V2OutboundMessage { message, num_rows }),
         OutboundMessage::V1(message) => {
             log::error!("dropping v1 message on v2 connection: {:?}", message);
@@ -1617,7 +1630,7 @@ async fn ws_encode_task(
     metrics: SendMetrics,
     config: ClientConfig,
     mut messages: mpsc::UnboundedReceiver<OutboundWsMessage>,
-    outgoing_frames: mpsc::UnboundedSender<Frame>,
+    outgoing_frames: mpsc::UnboundedSender<FrameSource>,
     bsatn_rlb_pool: BsatnRowListBuilderPool,
 ) {
     let mut encoder = WsEncoder {
@@ -1652,7 +1665,7 @@ struct WsEncoder<'a> {
     config: ClientConfig,
     buffers: SerializeBufferPool,
     metrics: &'a SendMetrics,
-    outgoing_frames: &'a mpsc::UnboundedSender<Frame>,
+    outgoing_frames: &'a mpsc::UnboundedSender<FrameSource>,
     bsatn_rlb_pool: &'a BsatnRowListBuilderPool,
     binary_server_messages: Vec<ws_v2::ServerMessage>,
 }
@@ -1663,7 +1676,7 @@ impl WsEncoder<'_> {
     async fn encode_batch(
         &mut self,
         message_batch: &mut Vec<OutboundWsMessage>,
-    ) -> Result<(), mpsc::error::SendError<Frame>> {
+    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
         match self.config.version {
             WsVersion::V1 => self.encode_v1_batch(message_batch).await,
             WsVersion::V2 => self.encode_v2_batch(message_batch).await,
@@ -1678,7 +1691,7 @@ impl WsEncoder<'_> {
     async fn encode_v1_batch(
         &mut self,
         message_batch: &mut Vec<OutboundWsMessage>,
-    ) -> Result<(), mpsc::error::SendError<Frame>> {
+    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
         for message in message_batch.drain(..) {
             match message {
                 OutboundWsMessage::Error(message) => {
@@ -1687,7 +1700,7 @@ impl WsEncoder<'_> {
                 OutboundWsMessage::Message(message) => {
                     let num_rows = message.num_rows();
                     match message {
-                        OutboundMessage::V2(_) => {
+                        OutboundMessage::V2(_) | OutboundMessage::Snapshot(_) => {
                             log::error!("dropping v2 message on v1 connection");
                             continue;
                         }
@@ -1708,7 +1721,7 @@ impl WsEncoder<'_> {
     async fn encode_v2_batch(
         &mut self,
         message_batch: &mut Vec<OutboundWsMessage>,
-    ) -> Result<(), mpsc::error::SendError<Frame>> {
+    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
         self.encode_binary_batch(message_batch, BinaryPayloadMode::Single).await
     }
 
@@ -1720,7 +1733,7 @@ impl WsEncoder<'_> {
     async fn encode_v3_batch(
         &mut self,
         message_batch: &mut Vec<OutboundWsMessage>,
-    ) -> Result<(), mpsc::error::SendError<Frame>> {
+    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
         self.encode_binary_batch(message_batch, BinaryPayloadMode::Coalesced)
             .await
     }
@@ -1737,7 +1750,7 @@ impl WsEncoder<'_> {
         &mut self,
         message_batch: &mut Vec<OutboundWsMessage>,
         mode: BinaryPayloadMode,
-    ) -> Result<(), mpsc::error::SendError<Frame>> {
+    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
         self.binary_server_messages.clear();
         self.binary_server_messages.reserve(match mode {
             BinaryPayloadMode::Single => 1,
@@ -1747,6 +1760,16 @@ impl WsEncoder<'_> {
         let mut total_bytes = 0;
 
         for message in message_batch.drain(..) {
+            if let OutboundWsMessage::Message(OutboundMessage::Snapshot(snapshot)) = message {
+                self.flush_binary_payload(&mut total_rows, &mut total_bytes).await?;
+                self.metrics.report(EncodedPayloadMetrics {
+                    timing: Duration::ZERO, // Already wire-encoded by the scanning producer.
+                    encoded_len: snapshot.encoded_len,
+                    num_rows: Some(snapshot.rows),
+                });
+                self.outgoing_frames.send(FrameSource::Scanning(snapshot))?;
+                continue;
+            }
             // Drop messages that are not valid for a binary websocket
             // connection. The conversion logs the protocol mismatch.
             let Some(v2_message) = v2_outbound_message(message) else {
@@ -1803,8 +1826,35 @@ impl WsEncoder<'_> {
         &mut self,
         total_rows: &mut Option<usize>,
         total_bytes: &mut usize,
-    ) -> Result<(), mpsc::error::SendError<Frame>> {
+    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
         if self.binary_server_messages.is_empty() {
+            return Ok(());
+        }
+        if *total_bytes >= LARGE_FRAME_THRESHOLD - 1
+            && self.config.compression == ws_v1::Compression::None
+            && matches!(
+                self.binary_server_messages.as_slice(),
+                [ws_v2::ServerMessage::SubscribeApplied(_)]
+            )
+        {
+            // One complete snapshot (also valid as a standalone v3 payload).
+            // Its length and all rows are known before handing it to the socket.
+            let message = self.binary_server_messages.pop().unwrap();
+            let encoded_len = *total_bytes + 1;
+            let pool = self.bsatn_rlb_pool.clone();
+            let (timing, frames) = spawn_rayon(move || {
+                let start = Instant::now();
+                let frames = snapshot::encode(message, &pool, encoded_len);
+                (start.elapsed(), frames)
+            })
+            .await;
+            self.metrics.report(EncodedPayloadMetrics {
+                timing,
+                encoded_len,
+                num_rows: total_rows.take(),
+            });
+            self.outgoing_frames.send(FrameSource::Packed(frames))?;
+            *total_bytes = 0;
             return Ok(());
         }
         let is_large = is_large_payload(*total_bytes);
@@ -1823,7 +1873,7 @@ impl WsEncoder<'_> {
         &mut self,
         num_rows: Option<usize>,
         message: impl ToProtocol<Encoded = SwitchedServerMessage> + Send + 'static,
-    ) -> Result<(), mpsc::error::SendError<Frame>> {
+    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
         let config = self.config;
         let bsatn_rlb_pool = self.bsatn_rlb_pool;
         self.encode_and_forward_message(|buf| ws_encode_message(config, buf, message, true, bsatn_rlb_pool, num_rows))
@@ -1840,7 +1890,7 @@ impl WsEncoder<'_> {
         &mut self,
         num_rows: Option<usize>,
         is_large: bool,
-    ) -> Result<(), mpsc::error::SendError<Frame>> {
+    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
         let buf = self.buffers.get();
         // `spawn_rayon` requires a `'static` closure, so the message Vec cannot
         // be borrowed from `self`. Move it into the closure and return the
@@ -1865,14 +1915,13 @@ impl WsEncoder<'_> {
 
     /// Encode one websocket payload using a reusable serialization buffer,
     /// forward its frames, then retain the buffer for later reuse.
-    async fn encode_and_forward_message<Encode, Fut, Frames>(
+    async fn encode_and_forward_message<Encode, Fut>(
         &mut self,
         encode: Encode,
-    ) -> Result<(), mpsc::error::SendError<Frame>>
+    ) -> Result<(), mpsc::error::SendError<FrameSource>>
     where
         Encode: FnOnce(SerializeBuffer) -> Fut,
-        Fut: Future<Output = (EncodedPayloadMetrics, InUseSerializeBuffer, Frames)>,
-        Frames: IntoIterator<Item = Frame>,
+        Fut: Future<Output = (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments)>,
     {
         let buf = self.buffers.get();
         let in_use = ws_forward_frames(self.metrics, self.outgoing_frames, encode(buf).await)?;
@@ -1885,16 +1934,12 @@ impl WsEncoder<'_> {
 /// frames to the websocket send task.
 fn ws_forward_frames(
     metrics: &SendMetrics,
-    outgoing_frames: &mpsc::UnboundedSender<Frame>,
-    encoded: (
-        EncodedPayloadMetrics,
-        InUseSerializeBuffer,
-        impl IntoIterator<Item = Frame>,
-    ),
-) -> Result<InUseSerializeBuffer, mpsc::error::SendError<Frame>> {
+    outgoing_frames: &mpsc::UnboundedSender<FrameSource>,
+    encoded: (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments),
+) -> Result<InUseSerializeBuffer, mpsc::error::SendError<FrameSource>> {
     let (stats, in_use, frames) = encoded;
     metrics.report(stats);
-    frames.into_iter().try_for_each(|frame| outgoing_frames.send(frame))?;
+    outgoing_frames.send(FrameSource::Packed(frames))?;
     Ok(in_use)
 }
 
@@ -1938,7 +1983,7 @@ async fn ws_encode_message(
     is_large_message: bool,
     bsatn_rlb_pool: &BsatnRowListBuilderPool,
     num_rows: Option<usize>,
-) -> (EncodedPayloadMetrics, InUseSerializeBuffer, impl Iterator<Item = Frame>) {
+) -> (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments) {
     let bsatn_rlb_pool = bsatn_rlb_pool.clone();
     // Serialization/compression can dominate large subscription or query
     // responses, so large payloads are offloaded to Rayon.
@@ -1979,11 +2024,7 @@ fn ws_encode_binary_frames(
     in_use: InUseSerializeBuffer,
     data: Bytes,
     num_rows: Option<usize>,
-) -> (
-    EncodedPayloadMetrics,
-    InUseSerializeBuffer,
-    impl Iterator<Item = Frame> + use<>,
-) {
+) -> (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments) {
     ws_encode_frames(timing, in_use, data.len(), data, Data::Binary, num_rows)
 }
 
@@ -1995,36 +2036,101 @@ fn ws_encode_frames(
     data: Bytes,
     ty: Data,
     num_rows: Option<usize>,
-) -> (
-    EncodedPayloadMetrics,
-    InUseSerializeBuffer,
-    impl Iterator<Item = Frame> + use<>,
-) {
+) -> (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments) {
     let metrics = EncodedPayloadMetrics {
         timing,
         encoded_len,
         num_rows,
     };
-    let frames = fragment(data, ty, 4096);
-    (metrics, in_use, frames)
+    (metrics, in_use, fragment(data, ty, 4096))
 }
 
-/// Split payload `data` of type `ty` into `fragment_size`d [`Frame`]s,
-/// according to the rules laid out in [RFC6455], Section 5.4.
-///
-/// [RFC6455]: https://datatracker.ietf.org/doc/html/rfc6455#section-5.4
-fn fragment(data: Bytes, ty: Data, fragment_size: usize) -> impl Iterator<Item = Frame> {
-    let len = data.len();
+#[derive(Debug)]
+enum FrameSource {
+    Packed(Fragments),
+    Scanning(Box<spacetimedb::subscription::scan_snapshot::ScanSnapshot>),
+}
 
-    (0..len).step_by(fragment_size).enumerate().map(move |(i, start)| {
-        let end = (start + fragment_size).min(len);
-        let chunk = data.slice(start..end);
+impl FrameSource {
+    fn frames(self) -> impl Stream<Item = Result<Frame, ()>> {
+        use futures::future::Either;
+        match self {
+            Self::Packed(frames) => Either::Left(futures::stream::iter(frames.map(Ok))),
+            Self::Scanning(mut snapshot) => Either::Right(stream! {
+                let mut remaining = snapshot.encoded_len;
+                let mut opcode = Data::Binary;
+                while remaining != 0 {
+                    let Ok(Some(mut chunk)) = snapshot.next_chunk().await else {
+                        yield Err(());
+                        return;
+                    };
+                    if chunk.is_empty() || chunk.len() > remaining
+                        || (chunk.len() != remaining && !chunk.len().is_multiple_of(LARGE_FRAME_SIZE)) {
+                        yield Err(());
+                        return;
+                    }
+                    while !chunk.is_empty() {
+                        let payload = chunk.split_to(chunk.len().min(LARGE_FRAME_SIZE));
+                        remaining -= payload.len();
+                        yield Ok(Frame::message(payload, OpCode::Data(opcode), remaining == 0));
+                        opcode = Data::Continue;
+                    }
+                }
+            }),
+        }
+    }
+}
 
-        let opcode = OpCode::Data(if i == 0 { ty } else { Data::Continue });
-        let is_final = end == len;
+const LARGE_FRAME_THRESHOLD: usize = 1024 * 1024;
+const LARGE_FRAME_SIZE: usize = 32 * 1024;
 
-        Frame::message(chunk, opcode, is_final)
-    })
+#[derive(Debug)]
+struct Fragments {
+    current: Bytes,
+    following: std::vec::IntoIter<Bytes>,
+    remaining: usize,
+    opcode: Data,
+    frame_size: usize,
+}
+
+fn fragment(data: Bytes, ty: Data, frame_size: usize) -> Fragments {
+    Fragments {
+        remaining: data.len(),
+        current: data,
+        following: Default::default(),
+        opcode: ty,
+        frame_size,
+    }
+}
+
+impl Iterator for Fragments {
+    type Item = Frame;
+
+    fn next(&mut self) -> Option<Frame> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.current.is_empty() {
+            self.current = self.following.next().expect("nonempty payload segment");
+        }
+        let len = self.frame_size.min(self.remaining);
+        let payload = if self.current.len() >= len {
+            self.current.split_to(len)
+        } else {
+            // Only a frame crossing a metadata/row-buffer boundary needs a copy.
+            let mut buf = BytesMut::with_capacity(len);
+            buf.extend_from_slice(&self.current);
+            while buf.len() < len {
+                self.current = self.following.next().expect("nonempty payload segment");
+                let take = self.current.len().min(len - buf.len());
+                buf.extend_from_slice(&self.current.split_to(take));
+            }
+            buf.freeze()
+        };
+        self.remaining -= len;
+        let op = std::mem::replace(&mut self.opcode, Data::Continue);
+        Some(Frame::message(payload, OpCode::Data(op), self.remaining == 0))
+    }
 }
 
 #[derive(Debug)]
@@ -2808,13 +2914,11 @@ mod tests {
             Bytes(Bytes),
         }
 
-        async fn encoder(mut rx: mpsc::UnboundedReceiver<OutgoingBytes>, tx: mpsc::UnboundedSender<Frame>) {
+        async fn encoder(mut rx: mpsc::UnboundedReceiver<OutgoingBytes>, tx: mpsc::UnboundedSender<FrameSource>) {
             while let Some(data) = rx.recv().await {
                 if let OutgoingBytes::Bytes(data) = data {
                     let frames = fragment(data, Data::Binary, 4096);
-                    for frame in frames {
-                        tx.send(frame).unwrap();
-                    }
+                    tx.send(FrameSource::Packed(frames)).unwrap();
                 }
             }
         }

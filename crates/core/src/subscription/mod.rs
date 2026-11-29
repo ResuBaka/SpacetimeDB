@@ -24,6 +24,7 @@ pub mod module_subscription_actor;
 pub mod module_subscription_manager;
 pub mod query;
 pub mod row_list_builder_pool;
+pub mod scan_snapshot;
 #[allow(clippy::module_inception)] // it's right this isn't ideal :/
 pub mod subscription;
 pub mod tx;

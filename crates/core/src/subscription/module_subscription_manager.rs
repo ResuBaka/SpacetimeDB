@@ -1795,12 +1795,20 @@ impl BroadcastQueue {
         tx_offset: Option<TransactionOffset>,
         message: impl Into<ws_v2::ServerMessage>,
     ) -> Result<(), BroadcastError> {
-        self.0.send(SendWorkerMessage::SendMessage {
+        self.send_outbound(recipient, tx_offset, OutboundMessage::V2(message.into()))
+    }
+
+    pub(super) fn send_outbound(
+        &self,
+        recipient: Arc<ClientConnectionSender>,
+        tx_offset: Option<TransactionOffset>,
+        message: OutboundMessage,
+    ) -> Result<(), BroadcastError> {
+        self.send(SendWorkerMessage::SendMessage {
             recipient,
             tx_offset,
-            message: OutboundMessage::V2(message.into()),
-        })?;
-        Ok(())
+            message,
+        })
     }
 
     pub fn send_client_message_v1(

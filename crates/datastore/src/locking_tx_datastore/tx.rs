@@ -132,6 +132,15 @@ impl StateView for TxId {
 }
 
 impl TxId {
+    /// The offset that release() will report for this immutable snapshot.
+    pub fn visible_offset(&self) -> TxOffset {
+        self.committed_state_shared_lock.next_tx_offset.saturating_sub(1)
+    }
+
+    pub fn snapshot_table(&self, id: TableId) -> Option<&spacetimedb_table::table::Table> {
+        self.committed_state_shared_lock.get_table(id)
+    }
+
     #[cfg(feature = "execution")]
     fn with_index<'a, R>(
         &'a self,
@@ -166,7 +175,7 @@ impl TxId {
         // in which case we'd wrongly return zero (a non-existent transaction).
         // This doesn not happen in practice, however, as [RelationalDB::set_initialized]
         // creates a transaction.
-        let tx_offset = self.committed_state_shared_lock.next_tx_offset.saturating_sub(1);
+        let tx_offset = self.visible_offset();
         let tx_metrics = TxMetrics::new(
             &self.ctx,
             self.timer,

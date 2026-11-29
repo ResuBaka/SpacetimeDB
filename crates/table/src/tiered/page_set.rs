@@ -348,6 +348,11 @@ impl PageInfo<'_> {
 type EvictionScratch = (Box<Vec<PageEvictionCandidate>>, Box<IntMap<PageId, PageIndex>>);
 
 impl PageSet {
+    /// Direct immutable access is only possible for always-resident storage.
+    pub(crate) fn resident_pages(&self) -> Option<&Pages> {
+        Some(&self.storage.resident()?.pages)
+    }
+
     /// Load and pin all existing disk-table pages for a policy conversion.
     pub(crate) fn pin_all_pages(&self) -> Result<Vec<PageHandle>, PageError> {
         assert!(!self.is_resident());

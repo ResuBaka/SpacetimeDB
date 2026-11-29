@@ -78,6 +78,38 @@ impl From<u64> for BlobNumBytes {
 
 impl MemoryUsage for BlobNumBytes {}
 
+pub struct FixedBsatnPage<'a> {
+    page: &'a Page,
+    stride: Size,
+    layout: &'a StaticLayout,
+}
+
+impl FixedBsatnPage<'_> {
+    pub fn encoded_len(&self) -> usize {
+        self.page.num_rows() * usize::from(self.layout.bsatn_length)
+    }
+
+    pub fn append_to(&self, buf: &mut impl BufReservedFill) {
+        let width = usize::from(self.layout.bsatn_length);
+        if width == 0 {
+            return;
+        }
+        // SAFETY: the page is immutably borrowed; each live slot has this
+        // layout. The checked slot count guarantees the entire output is filled.
+        unsafe {
+            buf.reserve_and_fill(self.encoded_len(), |dest| {
+                let mut slots = dest.chunks_exact_mut(width);
+                for offset in self.page.iter_fixed_len(self.stride) {
+                    let row = self.page.get_row_data(offset, self.stride);
+                    self.layout
+                        .serialize_row_into(slots.next().expect("live slot count too small"), row);
+                }
+                assert!(slots.next().is_none(), "live slot count too large");
+            });
+        }
+    }
+}
+
 pub type SeqIdList = SmallVec<[SequenceId; 4]>;
 static_assert_size!(SeqIdList, 24);
 
@@ -2147,6 +2179,19 @@ impl Table {
         }
     }
 
+    /// Fixed-width live rows in the same page/slot order as a full table scan.
+    pub fn fixed_bsatn_pages(&self) -> Option<(u16, impl Iterator<Item = FixedBsatnPage<'_>>)> {
+        let layout = self.static_layout()?;
+        let stride = self.row_size();
+        Some((
+            layout.bsatn_length,
+            self.pages()
+                .resident_pages()?
+                .iter_present_pages()
+                .map(move |page| FixedBsatnPage { page, stride, layout }),
+        ))
+    }
+
     /// Returns a list of all present row pointers.
     pub fn scan_all_row_ptrs(&self) -> Result<Vec<RowPointer>, TableError> {
         let mut ptrs = Vec::with_capacity(self.row_count as usize);
@@ -3533,6 +3578,50 @@ pub(crate) mod test {
             page_manager,
             EvictionPolicy::NeverEvict,
         )
+    }
+
+    #[test]
+    fn tiered_pages_keep_the_fault_aware_scan() {
+        let schema = TableSchema::from_product_type(ProductType::from([AlgebraicType::U64]));
+        let table = Table::new(
+            schema.into(),
+            SquashedOffset::COMMITTED_STATE,
+            PageManager::new_for_test().into(),
+            EvictionPolicy::Evictable,
+        );
+        assert!(table.fixed_bsatn_pages().is_none());
+    }
+
+    #[test]
+    fn fixed_snapshot_skips_padding_and_deleted_slots() {
+        let mut fixed = table(ProductType::from([
+            AlgebraicType::U8,
+            AlgebraicType::U64,
+            AlgebraicType::U8,
+        ]));
+        let blobs = BlobSet::new_for_test();
+        let mut packed = vec![42];
+        assert_eq!(fixed.num_rows(), 0);
+        let mut deleted = Vec::new();
+        for key in 0..4096u64 {
+            let (_, row) = fixed.insert(&blobs, &product![1u8, key, 2u8]).unwrap();
+            if key % 3 == 0 {
+                deleted.push(row.pointer());
+            }
+        }
+        for ptr in deleted {
+            fixed.delete(&blobs, ptr, |_| ()).unwrap();
+        }
+        let mut reference = packed.clone();
+        for row in fixed.scan_rows(&blobs) {
+            row.unwrap().to_bsatn_extend(&mut reference).unwrap();
+        }
+        let (width, pages) = fixed.fixed_bsatn_pages().unwrap();
+        assert_eq!(width, 10);
+        for page in pages {
+            page.append_to(&mut packed);
+        }
+        assert_eq!(packed, reference);
     }
 
     #[test]

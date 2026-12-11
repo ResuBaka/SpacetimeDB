@@ -2,7 +2,10 @@
 //! No changes to the shared SATS borrowing decoder or wire format.
 
 use crate::websocket::WsError;
-use spacetimedb_client_api_messages::websocket::{common::*, v2::ServerMessage};
+use spacetimedb_client_api_messages::websocket::{
+    common::*,
+    v2::{self, ServerMessage},
+};
 use spacetimedb_sats::{
     buffer::DecodeError,
     de::{self, Deserialize, Deserializer as _},
@@ -11,21 +14,38 @@ use spacetimedb_sats::{
 use std::io::{self, BufRead, BufReader, Read};
 use std::sync::Arc;
 
+// Only the internal handoff to generated bindings may change table boundaries.
+// Keep the raw-message APIs (including the comparison hooks) wire faithful.
+pub(crate) const BLOCK_INITIAL_ROWS: bool = cfg!(not(any(
+    feature = "client-cache",
+    feature = "retain-row-bytes",
+    feature = "browser",
+    target_arch = "wasm32",
+)));
+
 pub(crate) fn decode(raw: &[u8]) -> Result<ServerMessage, WsError> {
+    decode_frame(raw, false)
+}
+
+pub(crate) fn decode_for_connection(raw: &[u8]) -> Result<ServerMessage, WsError> {
+    decode_frame(raw, BLOCK_INITIAL_ROWS)
+}
+
+fn decode_frame(raw: &[u8], block_initial: bool) -> Result<ServerMessage, WsError> {
     match raw {
         [] => Err(WsError::EmptyMessage),
         [SERVER_MSG_COMPRESSION_TAG_NONE, bytes @ ..] => {
             spacetimedb_sats::bsatn::from_slice(bytes).map_err(|source| WsError::DeserializeMessage { source })
         }
         [SERVER_MSG_COMPRESSION_TAG_BROTLI, bytes @ ..] => {
-            decode_reader(brotli::Decompressor::new(bytes, 4096), "brotli")
+            decode_stream(brotli::Decompressor::new(bytes, 4096), "brotli", block_initial)
         }
         [SERVER_MSG_COMPRESSION_TAG_GZIP, bytes @ ..] => {
             let gzip = flate2::bufread::GzDecoder::new(bytes);
             if raw.len() <= 4096 {
-                decode_small_gzip(gzip)
+                decode_small_gzip(gzip, block_initial)
             } else {
-                decode_reader(gzip, "gzip")
+                decode_stream(gzip, "gzip", block_initial)
             }
         }
         [SERVER_MSG_COMPRESSION_TAG_ZSTD, bytes @ ..] => {
@@ -36,14 +56,14 @@ pub(crate) fn decode(raw: &[u8]) -> Result<ServerMessage, WsError> {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let reader = zstd::stream::read::Decoder::with_buffer(bytes).map_err(decompress_error)?;
-                decode_reader(reader, "zstd")
+                decode_stream(reader, "zstd", block_initial)
             }
             #[cfg(target_arch = "wasm32")]
             {
                 let mut reader = ruzstd::decoding::StreamingDecoder::new(bytes)
                     .map_err(io::Error::other)
                     .map_err(decompress_error)?;
-                let result = decode_reader(&mut reader, "zstd");
+                let result = decode_stream(&mut reader, "zstd", block_initial);
                 crate::compression::verify_zstd_checksum(&reader.decoder).map_err(decompress_error)?;
                 result
             }
@@ -54,7 +74,7 @@ pub(crate) fn decode(raw: &[u8]) -> Result<ServerMessage, WsError> {
 
 // Small transactions usually fit in one slice. Never size this buffer from
 // the wire, and never return a decoded message before checking the trailer.
-fn decode_small_gzip(mut gzip: impl Read) -> Result<ServerMessage, WsError> {
+fn decode_small_gzip(mut gzip: impl Read, block_initial: bool) -> Result<ServerMessage, WsError> {
     let mut scratch = [0; 8192];
     let mut n = 0;
     while n < scratch.len() {
@@ -75,16 +95,24 @@ fn decode_small_gzip(mut gzip: impl Read) -> Result<ServerMessage, WsError> {
     }
     // A small compressed input may expand into a large snapshot. Feed the
     // prefix to the ordinary streaming decoder and continue the same member.
-    decode_reader(scratch.as_slice().chain(gzip), "gzip")
+    decode_stream(scratch.as_slice().chain(gzip), "gzip", block_initial)
 }
 
 pub(crate) fn decode_reader(reader: impl Read, scheme: &'static str) -> Result<ServerMessage, WsError> {
+    decode_stream(reader, scheme, false)
+}
+
+fn decode_stream(reader: impl Read, scheme: &'static str, block_initial: bool) -> Result<ServerMessage, WsError> {
     let mut reader = BufReader::with_capacity(16 * 1024, reader);
     let mut decoder = Decoder {
         reader: &mut reader,
         io_error: None,
     };
-    let result = ServerMessage::deserialize(&mut decoder);
+    let result = if block_initial {
+        decoder.connection_message()
+    } else {
+        ServerMessage::deserialize(&mut decoder)
+    };
     let read_error = decoder.io_error.take();
     // Like the baseline, ignore trailing BSATN bytes, but validate the entire first
     // compressed stream/member, even when deserialization failed. Codec errors
@@ -104,7 +132,158 @@ struct Decoder<'a, R> {
     io_error: Option<io::Error>,
 }
 
+// Keep each allocation independently releasable by the generated parser.
+// A single Bytes sliced into many lists would still pin the entire field.
+const INITIAL_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+
+// Generated parsers consume QueryRows synchronously but only pass one list at
+// a time to TableUpdate. Provide optional capacity hints for that call alone.
+// Matching an owned Bytes handle by slice identity never relies on table order,
+// pointer arithmetic, or wire sentinels. Missing a hint affects only allocation.
+#[cfg(not(target_arch = "wasm32"))]
+tokio::task_local! {
+    static INITIAL_CAPACITY: std::cell::RefCell<Vec<(bytes::Bytes, usize)>>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parse_initial<T>(rows: v2::QueryRows, parse: impl FnOnce(v2::QueryRows) -> T) -> T {
+    if !BLOCK_INITIAL_ROWS || rows.tables.len() < 2 {
+        return parse(rows);
+    }
+    let mut hints = Vec::new();
+    for group in rows.tables.chunk_by(|a, b| a.table == b.table) {
+        if group.len() < 2 || group[0].rows.num_bytes() < INITIAL_BLOCK_BYTES / 3 {
+            continue;
+        }
+        let (RowSizeHint::FixedSize(width), first) = group[0].rows.clone().into_inner() else {
+            continue;
+        };
+        let width = usize::from(width);
+        let count = group.iter().try_fold(0usize, |total, entry| {
+            let (RowSizeHint::FixedSize(size), data) = entry.rows.clone().into_inner() else {
+                return None;
+            };
+            if width == 0 || usize::from(size) != width || !data.len().is_multiple_of(width) {
+                return None;
+            }
+            total.checked_add(data.len() / width)
+        });
+        if let Some(count) = count {
+            hints.push((first, count));
+        }
+    }
+    INITIAL_CAPACITY.sync_scope(hints.into(), || parse(rows))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn initial_capacity(rows: &BsatnRowList) -> Option<usize> {
+    INITIAL_CAPACITY
+        .try_with(|hints| {
+            let mut hints = hints.borrow_mut();
+            if hints.is_empty() {
+                return None;
+            }
+            let (_, data) = rows.clone().into_inner();
+            let pos = hints
+                .iter()
+                .position(|(first, _)| std::ptr::eq(&first[..], &data[..]))?;
+            Some(hints.swap_remove(pos).1)
+        })
+        .ok()
+        .flatten()
+}
+
 impl<R: Read> Decoder<'_, R> {
+    fn connection_message(&mut self) -> Result<ServerMessage, DecodeError> {
+        // Peek at the v2 BSATN sum tag without consuming it on the usual
+        // path. Only SubscribeApplied contains initial inserts.
+        const SUBSCRIBE_APPLIED: u8 = 1;
+        loop {
+            match self.reader.fill_buf() {
+                Ok([SUBSCRIBE_APPLIED, ..]) => break,
+                Ok(_) => return ServerMessage::deserialize(self),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.io_error = Some(e);
+                    return Err(DecodeError::BufferLength {
+                        for_type: "stream",
+                        expected: 1,
+                        given: 0,
+                    });
+                }
+            }
+        }
+        self.reader.consume(1);
+        let request_id = self.deserialize_u32()?;
+        let query_set_id = QuerySetId::deserialize(&mut *self)?;
+        let count = self.deserialize_u32()?;
+        let mut tables = Vec::new();
+        for _ in 0..count {
+            self.initial_table(&mut tables)?;
+        }
+        Ok(ServerMessage::SubscribeApplied(v2::SubscribeApplied {
+            request_id,
+            query_set_id,
+            rows: v2::QueryRows { tables: tables.into() },
+        }))
+    }
+
+    // v2 SingleTableRows = table name, size hint, length-prefixed row bytes.
+    fn initial_table(&mut self, tables: &mut Vec<v2::SingleTableRows>) -> Result<(), DecodeError> {
+        let table = spacetimedb_sats::raw_identifier::RawIdentifier::deserialize(&mut *self)?;
+        let hint = RowSizeHint::deserialize(&mut *self)?;
+        let mut len = self.deserialize_u32()? as usize;
+        match &hint {
+            RowSizeHint::FixedSize(width) => {
+                let width = usize::from(*width);
+                if width == 0 || !len.is_multiple_of(width) {
+                    return Err(DecodeError::Other("invalid fixed-size initial row list".into()));
+                }
+                if len > INITIAL_BLOCK_BYTES {
+                    // Generated parse_initial_rows appends repeated names in
+                    // order, then publishes one update. Balance whole rows
+                    // across blocks so a tiny tail won't force excess capacity.
+                    let blocks = len.div_ceil(INITIAL_BLOCK_BYTES / width * width);
+                    let block = (len / width).div_ceil(blocks) * width;
+                    while len > 0 {
+                        let n = len.min(block);
+                        tables.push(v2::SingleTableRows {
+                            table: table.clone(),
+                            rows: BsatnRowList::new(hint.clone(), self.initial_block(n)?),
+                        });
+                        len -= n;
+                    }
+                    return Ok(());
+                }
+            }
+            RowSizeHint::RowOffsets(offsets) => {
+                // Variable rows stay contiguous. Reject impossible ranges
+                // before the row iterator can slice out of bounds.
+                if offsets.last().is_some_and(|&end| end > len as u64) || !offsets.is_sorted() {
+                    return Err(DecodeError::Other("invalid initial row offsets".into()));
+                }
+            }
+        }
+        // Keep even empty tables: their presence triggers initial callbacks.
+        tables.push(v2::SingleTableRows {
+            table,
+            rows: BsatnRowList::new(hint, self.bytes_of_len(len)?.into()),
+        });
+        Ok(())
+    }
+
+    // Releasing each anonymous mapping returns its pages immediately even
+    // with an allocator that caches multi-MiB buffers across reconnects.
+    fn initial_block(&mut self, len: usize) -> Result<bytes::Bytes, DecodeError> {
+        debug_assert!(len <= INITIAL_BLOCK_BYTES);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut map) = memmap2::MmapMut::map_anon(len) {
+            self.exact(&mut map)?;
+            return Ok(bytes::Bytes::from_owner(map));
+        }
+        Ok(self.bytes_of_len(len)?.into())
+    }
+
     fn exact(&mut self, out: &mut [u8]) -> Result<(), DecodeError> {
         let mut given = 0;
         while given < out.len() {
@@ -137,6 +316,10 @@ impl<R: Read> Decoder<'_, R> {
 
     fn bytes(&mut self) -> Result<Vec<u8>, DecodeError> {
         let len = u32::from_le_bytes(self.array()?) as usize;
+        self.bytes_of_len(len)
+    }
+
+    fn bytes_of_len(&mut self, len: usize) -> Result<Vec<u8>, DecodeError> {
         let mut bytes = Vec::new();
         // A complete field already in the decompressed buffer needs one copy,
         // not a zero-fill followed by a read into the same memory.
@@ -291,5 +474,144 @@ impl<'de, R: Read, T: de::DeserializeSeed<'de> + Clone> de::ArrayAccess<'de> for
         // just as for the slice decoder. Later collection growth retains the
         // existing SATS allocation behavior (not universally fallible).
         Some(self.remaining.min(4096))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{spacetime_module::TableUpdate, websocket::WsConnection};
+    use spacetimedb_sats::bsatn;
+    use std::io::Write;
+
+    fn table(name: &'static str, hint: RowSizeHint, bytes: Vec<u8>) -> v2::SingleTableRows {
+        v2::SingleTableRows {
+            table: name.into(),
+            rows: BsatnRowList::new(hint, bytes.into()),
+        }
+    }
+
+    fn snapshot(tables: Vec<v2::SingleTableRows>) -> Vec<u8> {
+        bsatn::to_vec(&ServerMessage::SubscribeApplied(v2::SubscribeApplied {
+            request_id: 7,
+            query_set_id: QuerySetId::new(9),
+            rows: v2::QueryRows { tables: tables.into() },
+        }))
+        .unwrap()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut writer =
+            flate2::write::GzEncoder::new(vec![SERVER_MSG_COMPRESSION_TAG_GZIP], flate2::Compression::fast());
+        writer.write_all(bytes).unwrap();
+        writer.finish().unwrap()
+    }
+
+    #[test]
+    fn initial_blocks_preserve_order_duplicates_empty_and_variable_rows() {
+        // 12 does not divide the block size. Distinct rows straddle the cut.
+        let n = INITIAL_BLOCK_BYTES / 12 / 2 + 1;
+        let mut bytes = vec![0; (n - 1) * 12];
+        bytes.extend(bsatn::to_vec(&(1u64, 2u32)).unwrap());
+        let last = bsatn::to_vec(&(3u64, 4u32)).unwrap();
+        bytes.extend(&last);
+        bytes.resize(2 * n * 12, 0);
+        let raw = snapshot(vec![
+            table("t", RowSizeHint::FixedSize(12), bytes),
+            table("empty", RowSizeHint::FixedSize(12), vec![]),
+            table("t", RowSizeHint::RowOffsets([0].into()), last),
+        ]);
+        let wire = gzip(&raw);
+        assert_eq!(bsatn::to_vec(&decode(&wire).unwrap()).unwrap(), raw);
+        let ServerMessage::SubscribeApplied(msg) = WsConnection::parse_response(&wire).unwrap() else {
+            panic!()
+        };
+        assert_eq!(msg.request_id, 7);
+        assert_eq!(msg.query_set_id, QuerySetId::new(9));
+        let tables = msg.rows.tables;
+        if !BLOCK_INITIAL_ROWS {
+            assert_eq!(tables.len(), 3);
+            return;
+        }
+        assert_eq!(tables.len(), 4);
+        assert_eq!(tables[0].rows.len(), n);
+        assert_eq!(tables[1].rows.len(), n);
+        assert!(tables[2].rows.is_empty());
+        assert_eq!(&*tables[2].table, "empty");
+        let mut update = TableUpdate::<(u64, u32)>::default();
+        for entry in tables {
+            if &*entry.table == "t" {
+                update.append_initial_rows(entry.rows).unwrap();
+            }
+        }
+        assert_eq!(update.inserts().len(), 2 * n + 1);
+        assert_eq!(update.inserts()[n - 1].row, (1, 2));
+        assert_eq!(update.inserts()[n].row, (3, 4));
+        assert_eq!(update.inserts()[2 * n].row, (3, 4));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn generated_append_reserves_once_and_releases_the_first_block() {
+        if !BLOCK_INITIAL_ROWS {
+            return;
+        }
+        let count = INITIAL_BLOCK_BYTES / 8 + 1;
+        let raw = snapshot(vec![table("t", RowSizeHint::FixedSize(8), vec![0; count * 8])]);
+        let ServerMessage::SubscribeApplied(msg) = decode_for_connection(&gzip(&raw)).unwrap() else {
+            panic!()
+        };
+        parse_initial(msg.rows, |rows| {
+            let mut chunks = rows.tables.into_vec().into_iter();
+            let first = chunks.next().unwrap();
+            let mut update = TableUpdate::<u64>::default();
+            // An unrelated append inside the same call must not take the hint.
+            assert!(initial_capacity(&BsatnRowList::default()).is_none());
+            update.append_initial_rows(first.rows).unwrap();
+            let allocation = update.inserts().as_ptr();
+            assert_eq!(update.lists_mut().inserts.capacity(), count);
+            assert!(INITIAL_CAPACITY.with(|hints| hints.borrow().is_empty()));
+            for chunk in chunks {
+                update.append_initial_rows(chunk.rows).unwrap();
+            }
+            assert_eq!(update.inserts().len(), count);
+            assert_eq!(update.inserts().as_ptr(), allocation);
+        });
+        assert!(INITIAL_CAPACITY.try_with(|_| ()).is_err());
+    }
+
+    #[test]
+    fn initial_failure_and_trailer_precedence() {
+        let mut raw = snapshot(vec![table(
+            "t",
+            RowSizeHint::FixedSize(4),
+            vec![0; INITIAL_BLOCK_BYTES + 4],
+        )]);
+        let mut wire = gzip(&raw);
+        let crc = wire.len() - 8;
+        wire[crc] ^= 1;
+        assert!(matches!(decode_for_connection(&wire), Err(WsError::Decompress { .. })));
+        raw.pop();
+        assert!(matches!(
+            decode_for_connection(&gzip(&raw)),
+            Err(WsError::DeserializeMessage { .. })
+        ));
+        if !BLOCK_INITIAL_ROWS {
+            return;
+        }
+        for hint in [
+            RowSizeHint::FixedSize(0),
+            RowSizeHint::FixedSize(3),
+            RowSizeHint::RowOffsets([0, 7, 4].into()),
+            RowSizeHint::RowOffsets([0, 9000].into()),
+        ] {
+            let mut wire = gzip(&snapshot(vec![table("bad", hint, vec![0; 8192])]));
+            assert!(matches!(
+                decode_for_connection(&wire),
+                Err(WsError::DeserializeMessage { .. })
+            ));
+            wire.pop();
+            assert!(matches!(decode_for_connection(&wire), Err(WsError::Decompress { .. })));
+        }
     }
 }

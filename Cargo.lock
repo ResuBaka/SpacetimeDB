@@ -8791,6 +8791,7 @@ dependencies = [
  "libdeflater",
  "log",
  "lz4_flex",
+ "memmap2",
  "native-tls",
  "once_cell",
  "prometheus",

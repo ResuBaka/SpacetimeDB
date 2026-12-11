@@ -1535,7 +1535,10 @@ async fn parse_loop<M: SpacetimeModule>(
             ws::v2::ServerMessage::SubscribeApplied(subscribe_applied) => {
                 let db_update = subscribe_applied.rows;
                 let query_set_id = subscribe_applied.query_set_id;
-                match M::DbUpdate::parse_initial_rows(db_update) {
+                let parse = M::DbUpdate::parse_initial_rows;
+                #[cfg(all(feature = "streaming-decompression", not(target_arch = "wasm32")))]
+                let parse = |rows| crate::streaming_decompression::parse_initial(rows, parse);
+                match parse(db_update) {
                     Err(e) => ParsedMessage::Error(
                         InternalError::failed_parse("DbUpdate", "SubscribeApplied")
                             .with_cause(e)

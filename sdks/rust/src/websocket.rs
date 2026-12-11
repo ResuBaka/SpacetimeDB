@@ -559,7 +559,7 @@ impl WsConnection {
     pub(crate) fn parse_response(bytes: &[u8]) -> Result<ws::v2::ServerMessage, WsError> {
         #[cfg(feature = "streaming-decompression")]
         {
-            crate::streaming_decompression::decode(bytes)
+            crate::streaming_decompression::decode_for_connection(bytes)
         }
         #[cfg(not(feature = "streaming-decompression"))]
         {

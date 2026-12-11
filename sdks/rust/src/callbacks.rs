@@ -190,13 +190,13 @@ fn invoke_owned_initial_callbacks<Context, Row: Any + Clone>(
         return;
     }
     #[cfg(not(feature = "client-cache"))]
-    let rows = std::mem::take(&mut update.inserts)
+    let rows = std::mem::take(&mut update.lists_mut().inserts)
         .into_iter()
         .map(|row| row.row)
         .collect::<Vec<_>>();
     // Preserve cache-enabled behavior: the cache/update may still own rows.
     #[cfg(feature = "client-cache")]
-    let rows = update.inserts.iter().map(|row| row.row.clone()).collect::<Vec<_>>();
+    let rows = update.inserts().iter().map(|row| row.row.clone()).collect::<Vec<_>>();
     let mut rows = Some(rows);
     for callback in callbacks.values_mut() {
         if let InitialCallbackKind::Owned(callback) = callback {
@@ -336,7 +336,7 @@ mod initial_callback_tests {
     fn initial(rows: Vec<WithBsatn<Row>>) -> crate::spacetime_module::TableUpdate<Row> {
         let mut update = crate::spacetime_module::TableUpdate::default();
         let mut part = crate::spacetime_module::TableUpdate::default();
-        part.inserts = rows;
+        part.lists_mut().inserts = rows;
         update.append(part);
         update.mark_initial();
         update
@@ -346,7 +346,7 @@ mod initial_callback_tests {
     fn single_owned_listener_moves_payloads_in_cacheless_mode() {
         let clones = Arc::new(AtomicUsize::new(0));
         let mut update = initial(rows(&clones));
-        let payload = update.inserts[0].row.value.as_ptr() as usize;
+        let payload = update.inserts()[0].row.value.as_ptr() as usize;
         let received = Arc::new(std::sync::Mutex::new(None));
         let output = Arc::clone(&received);
         let mut callbacks: HashMap<_, InitialCallbackKind<()>> = HashMap::default();
@@ -361,7 +361,7 @@ mod initial_callback_tests {
             })),
         );
         // This phase must not call the owned listener, and must not clone rows.
-        invoke_initial_callbacks(&mut callbacks, &(), &update.inserts);
+        invoke_initial_callbacks(&mut callbacks, &(), update.initial_rows().unwrap());
         assert!(received.lock().unwrap().is_none());
         assert_eq!(clones.load(Ordering::Relaxed), 0);
         invoke_owned_initial_callbacks(&mut callbacks, &(), &mut update);
@@ -369,7 +369,10 @@ mod initial_callback_tests {
             clones.load(Ordering::Relaxed),
             if cfg!(feature = "client-cache") { 5 } else { 0 }
         );
-        assert_eq!(update.inserts.len(), if cfg!(feature = "client-cache") { 5 } else { 0 });
+        assert_eq!(
+            update.inserts().len(),
+            if cfg!(feature = "client-cache") { 5 } else { 0 }
+        );
         drop(update);
         let received = received.lock().unwrap();
         let rows = received.as_ref().unwrap();
@@ -437,7 +440,7 @@ mod initial_callback_tests {
                 observed.fetch_add(1, Ordering::Relaxed);
             })),
         );
-        invoke_initial_callbacks(&mut callbacks, &(), &update.inserts);
+        invoke_initial_callbacks(&mut callbacks, &(), update.initial_rows().unwrap());
         invoke_owned_initial_callbacks(&mut callbacks, &(), &mut update);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert_eq!(
@@ -464,14 +467,14 @@ mod initial_callback_tests {
         }
         let clones = Arc::new(AtomicUsize::new(0));
         let mut live = crate::spacetime_module::TableUpdate::default();
-        live.inserts = rows(&clones);
+        live.lists_mut().inserts = rows(&clones);
         invoke_owned_initial_callbacks(&mut callbacks, &(), &mut live);
-        assert_eq!(live.inserts.len(), 5);
+        assert_eq!(live.inserts().len(), 5);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         callbacks.remove(&id);
         let mut update = initial(rows(&clones));
         invoke_owned_initial_callbacks(&mut callbacks, &(), &mut update);
-        assert_eq!(update.inserts.len(), 5);
+        assert_eq!(update.inserts().len(), 5);
         assert_eq!(clones.load(Ordering::Relaxed), 0);
     }
 }

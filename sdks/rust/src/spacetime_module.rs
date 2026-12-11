@@ -3,12 +3,12 @@
 //! This module is internal, and may incompatibly change without warning.
 
 use crate::{
+    __codegen::InternalError,
     callbacks::DbCallbacks,
     client_cache::ClientCache,
     db_connection::DbContextImpl,
     subscription::{OnEndedCallback, SubscriptionHandleImpl},
     Event, ReducerEvent,
-    __codegen::InternalError,
 };
 #[cfg(any(feature = "client-cache", feature = "retain-row-bytes", test))]
 use bytes::Bytes;
@@ -261,17 +261,54 @@ pub type BsatnBytes = [u8; 0];
 
 #[derive(Debug)]
 pub struct TableUpdate<Row> {
-    pub inserts: Vec<WithBsatn<Row>>,
-    pub deletes: Vec<WithBsatn<Row>>,
+    rows: TableRows<Row>,
     present: bool,
     initial: bool,
+}
+
+#[derive(Debug)]
+enum TableRows<Row> {
+    Lists(RowLists<Row>),
+    // A live change usually has one old and one new row. Own them together
+    // without making the generated update enum as large as its largest row.
+    #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+    Pair(Box<[WithBsatn<Row>; 2]>),
+}
+
+#[derive(Debug)]
+pub(crate) struct RowLists<Row> {
+    pub(crate) inserts: Vec<WithBsatn<Row>>,
+    pub(crate) deletes: Vec<WithBsatn<Row>>,
+}
+
+impl<Row> Default for TableRows<Row> {
+    fn default() -> Self {
+        Self::Lists(RowLists {
+            inserts: Vec::new(),
+            deletes: Vec::new(),
+        })
+    }
+}
+
+#[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+impl<Row> TableRows<Row> {
+    fn into_lists(self) -> RowLists<Row> {
+        match self {
+            Self::Lists(rows) => rows,
+            Self::Pair(pair) => {
+                // Keep the pair's allocation for old rows.
+                let mut deletes = Vec::from(pair as Box<[_]>);
+                let inserts = vec![deletes.pop().unwrap()];
+                RowLists { inserts, deletes }
+            }
+        }
+    }
 }
 
 impl<Row> Default for TableUpdate<Row> {
     fn default() -> Self {
         Self {
-            inserts: Default::default(),
-            deletes: Default::default(),
+            rows: TableRows::default(),
             present: false,
             initial: false,
         }
@@ -279,6 +316,44 @@ impl<Row> Default for TableUpdate<Row> {
 }
 
 impl<Row> TableUpdate<Row> {
+    /// Inserted rows in wire order, including any retained BSATN bytes.
+    pub fn inserts(&self) -> &[WithBsatn<Row>] {
+        match &self.rows {
+            TableRows::Lists(rows) => &rows.inserts,
+            #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+            TableRows::Pair(pair) => &pair[1..],
+        }
+    }
+
+    /// Deleted rows in wire order, including any retained BSATN bytes.
+    pub fn deletes(&self) -> &[WithBsatn<Row>] {
+        match &self.rows {
+            TableRows::Lists(rows) => &rows.deletes,
+            #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+            TableRows::Pair(pair) => &pair[..1],
+        }
+    }
+
+    pub(crate) fn initial_rows(&self) -> Option<&Vec<WithBsatn<Row>>> {
+        match &self.rows {
+            TableRows::Lists(rows) if self.initial => Some(&rows.inserts),
+            _ => None,
+        }
+    }
+
+    // Only repeated chunks and initial delivery need independently growable lists.
+    pub(crate) fn lists_mut(&mut self) -> &mut RowLists<Row> {
+        #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+        if matches!(self.rows, TableRows::Pair(_)) {
+            self.rows = TableRows::Lists(std::mem::take(&mut self.rows).into_lists());
+        }
+        match &mut self.rows {
+            TableRows::Lists(rows) => rows,
+            #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+            TableRows::Pair(_) => unreachable!(),
+        }
+    }
+
     /// Whether generated dispatch must process this table. An empty initial
     /// snapshot is meaningful and must still reach initial callbacks.
     #[inline]
@@ -287,9 +362,28 @@ impl<Row> TableUpdate<Row> {
     }
 
     pub fn append(&mut self, other: TableUpdate<Row>) {
-        Self::append_rows(&mut self.inserts, other.inserts);
-        Self::append_rows(&mut self.deletes, other.deletes);
         self.present = true;
+        if other.is_empty() {
+            return;
+        }
+        #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+        if !self.initial && self.is_empty() && matches!(other.rows, TableRows::Pair(_)) {
+            self.rows = other.rows;
+            return;
+        }
+        let target = self.lists_mut();
+        match other.rows {
+            TableRows::Lists(source) => {
+                Self::append_rows(&mut target.inserts, source.inserts);
+                Self::append_rows(&mut target.deletes, source.deletes);
+            }
+            #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+            TableRows::Pair(pair) => {
+                let [old, new] = *pair;
+                target.deletes.push(old);
+                target.inserts.push(new);
+            }
+        }
     }
 
     fn append_rows(target: &mut Vec<WithBsatn<Row>>, mut source: Vec<WithBsatn<Row>>) {
@@ -306,6 +400,7 @@ impl<Row> TableUpdate<Row> {
     }
 
     pub fn mark_initial(&mut self) {
+        self.lists_mut();
         self.initial = self.present;
     }
 
@@ -314,13 +409,13 @@ impl<Row> TableUpdate<Row> {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.inserts.is_empty() && self.deletes.is_empty()
+        self.inserts().is_empty() && self.deletes().is_empty()
     }
 
     /// For event tables: convert inserts directly to a `TableAppliedDiff`
     /// without touching the client cache. Each insert fires `on_insert` callbacks.
     pub fn into_event_diff(&self) -> crate::client_cache::TableAppliedDiff<'_, Row> {
-        crate::client_cache::TableAppliedDiff::from_event_inserts(&self.inserts)
+        crate::client_cache::TableAppliedDiff::from_event_inserts(self.inserts())
     }
 }
 
@@ -328,9 +423,14 @@ impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
     /// Decode one initial query result into this table's accumulated inserts.
     /// Even an empty list means the table is present in the snapshot.
     pub fn append_initial_rows(&mut self, rows: BsatnRowList) -> crate::Result<()> {
-        let start = self.inserts.len();
-        if let Err(err) = Self::parse_from_row_list(&mut self.inserts, &rows) {
-            self.inserts.truncate(start);
+        let inserts = &mut self.lists_mut().inserts;
+        let start = inserts.len();
+        #[cfg(all(feature = "streaming-decompression", not(target_arch = "wasm32")))]
+        if let Some(count) = crate::streaming_decompression::initial_capacity(&rows) {
+            inserts.reserve_exact(count);
+        }
+        if let Err(err) = Self::parse_from_row_list(inserts, &rows) {
+            inserts.truncate(start);
             return Err(err);
         }
         self.present = true;
@@ -339,6 +439,26 @@ impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
 
     /// Parse `raw_updates` into a [`TableUpdate`].
     pub fn parse_table_update(raw_updates: ws::v2::TableUpdate) -> crate::Result<TableUpdate<Row>> {
+        #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+        if let [ws::v2::TableUpdateRows::PersistentTable(rows)] = &raw_updates.rows[..]
+            && let Some(old) = rows.deletes.single_row_slice()
+            && let Some(new) = rows.inserts.single_row_slice()
+        {
+            return Ok(Self {
+                rows: TableRows::Pair(Box::new([
+                    WithBsatn {
+                        row: Self::decode_row(old)?,
+                        bsatn: [],
+                    },
+                    WithBsatn {
+                        row: Self::decode_row(new)?,
+                        bsatn: [],
+                    },
+                ])),
+                present: true,
+                initial: false,
+            });
+        }
         let mut inserts = Vec::new();
         let mut deletes = Vec::new();
         for update in raw_updates.rows {
@@ -353,8 +473,7 @@ impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
             }
         }
         Ok(Self {
-            inserts,
-            deletes,
+            rows: TableRows::Lists(RowLists { inserts, deletes }),
             present: true,
             initial: false,
         })
@@ -414,8 +533,10 @@ where
     let mut deletes = Vec::new();
     TableUpdate::parse_from_row_list(&mut deletes, &rows)?;
     Ok(TableUpdate {
-        inserts: Vec::new(),
-        deletes,
+        rows: TableRows::Lists(RowLists {
+            inserts: Vec::new(),
+            deletes,
+        }),
         present: true,
         initial: false,
     })
@@ -445,13 +566,61 @@ mod table_update_append_tests {
         rows.iter().map(|row| row.row).collect()
     }
 
+    fn pair(old: u32, new: u32) -> TableUpdate<u32> {
+        TableUpdate::parse_table_update(ws::v2::TableUpdate {
+            table_name: "test".into(),
+            rows: Box::new([ws::v2::TableUpdateRows::PersistentTable(ws::v2::PersistentTableRows {
+                deletes: raw_rows(&[old]),
+                inserts: raw_rows(&[new]),
+            })]),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn live_pair_can_be_adopted_merged_and_marked_initial() {
+        let first = pair(10, 11);
+        let old = first.deletes().as_ptr();
+        let new = first.inserts().as_ptr();
+        let mut combined = TableUpdate::default();
+        combined.append(first);
+        combined.append(TableUpdate::default());
+        assert_eq!(combined.deletes().as_ptr(), old);
+        assert_eq!(combined.inserts().as_ptr(), new);
+        assert!(combined.has_changes());
+        assert!(combined.initial_rows().is_none());
+        assert!(combined.into_event_diff().inserts().copied().eq([11]));
+
+        combined.append(pair(10, 12));
+        combined.append(parse_row_list_as_deletes(raw_rows(&[20])).unwrap());
+        assert_eq!(values(combined.deletes()), [10, 10, 20]);
+        assert_eq!(values(combined.inserts()), [11, 12]);
+
+        let mut initial = pair(1, 2);
+        initial.mark_initial();
+        assert_eq!(values(initial.initial_rows().unwrap()), [2]);
+        initial.append(pair(3, 4));
+        assert_eq!(values(initial.initial_rows().unwrap()), [2, 4]);
+        assert_eq!(values(initial.deletes()), [1, 3]);
+    }
+
+    #[test]
+    fn failed_append_to_live_pair_preserves_both_sides() {
+        let mut update = pair(10, 11);
+        let malformed = BsatnRowList::new(RowSizeHint::RowOffsets([0, 4].into()), vec![20, 0, 0, 0, 1].into());
+        assert!(update.append_initial_rows(malformed).is_err());
+        assert_eq!(values(update.deletes()), [10]);
+        assert_eq!(values(update.inserts()), [11]);
+        assert!(!update.is_initial());
+    }
+
     #[test]
     fn failed_initial_list_does_not_leave_partial_rows() {
         let mut update = parse_row_list_as_inserts::<u32>(raw_rows(&[10])).unwrap();
         // The first row decodes; the second has only one of its four bytes.
         let malformed = || BsatnRowList::new(RowSizeHint::RowOffsets([0, 4].into()), vec![20, 0, 0, 0, 1].into());
         assert!(update.append_initial_rows(malformed()).is_err());
-        assert_eq!(values(&update.inserts), [10]);
+        assert_eq!(values(update.inserts()), [10]);
 
         let mut absent = TableUpdate::<u32>::default();
         assert!(absent.append_initial_rows(malformed()).is_err());
@@ -461,17 +630,17 @@ mod table_update_append_tests {
 
     #[test]
     fn initial_parse_append_adopts_the_parsed_insert_allocation() {
-        let parsed = parse_row_list_as_inserts::<u32>(raw_rows(&[10, 20, 30])).unwrap();
-        let allocation = parsed.inserts.as_ptr();
-        let capacity = parsed.inserts.capacity();
-        let serialized = parsed.inserts[0].bsatn.as_ptr();
+        let mut parsed = parse_row_list_as_inserts::<u32>(raw_rows(&[10, 20, 30])).unwrap();
+        let allocation = parsed.inserts().as_ptr();
+        let capacity = parsed.lists_mut().inserts.capacity();
+        let serialized = parsed.inserts()[0].bsatn.as_ptr();
         let mut combined = TableUpdate::default();
         combined.append(parsed);
-        assert_eq!(combined.inserts.as_ptr(), allocation);
-        assert_eq!(combined.inserts.capacity(), capacity);
-        assert_eq!(combined.inserts[0].bsatn.as_ptr(), serialized);
-        assert_eq!(values(&combined.inserts), [10, 20, 30]);
-        assert!(combined.deletes.is_empty());
+        assert_eq!(combined.inserts().as_ptr(), allocation);
+        assert_eq!(combined.lists_mut().inserts.capacity(), capacity);
+        assert_eq!(combined.inserts()[0].bsatn.as_ptr(), serialized);
+        assert_eq!(values(combined.inserts()), [10, 20, 30]);
+        assert!(combined.deletes().is_empty());
         assert!(!combined.is_initial());
         combined.mark_initial();
         assert!(combined.is_initial());
@@ -479,15 +648,15 @@ mod table_update_append_tests {
 
     #[test]
     fn unsubscribe_parse_append_adopts_the_parsed_delete_allocation() {
-        let parsed = parse_row_list_as_deletes::<u32>(raw_rows(&[10, 20])).unwrap();
-        let allocation = parsed.deletes.as_ptr();
-        let capacity = parsed.deletes.capacity();
+        let mut parsed = parse_row_list_as_deletes::<u32>(raw_rows(&[10, 20])).unwrap();
+        let allocation = parsed.deletes().as_ptr();
+        let capacity = parsed.lists_mut().deletes.capacity();
         let mut combined = TableUpdate::default();
         combined.append(parsed);
-        assert_eq!(combined.deletes.as_ptr(), allocation);
-        assert_eq!(combined.deletes.capacity(), capacity);
-        assert_eq!(values(&combined.deletes), [10, 20]);
-        assert!(combined.inserts.is_empty());
+        assert_eq!(combined.deletes().as_ptr(), allocation);
+        assert_eq!(combined.lists_mut().deletes.capacity(), capacity);
+        assert_eq!(values(combined.deletes()), [10, 20]);
+        assert!(combined.inserts().is_empty());
     }
 
     #[test]
@@ -498,35 +667,44 @@ mod table_update_append_tests {
         combined.append(parse_row_list_as_inserts::<u32>(raw_rows(&[1, 2])).unwrap());
         combined.append(parse_row_list_as_deletes::<u32>(raw_rows(&[10])).unwrap());
         let mut next = parse_row_list_as_inserts::<u32>(raw_rows(&[3, 4])).unwrap();
-        next.deletes = parse_row_list_as_deletes::<u32>(raw_rows(&[20, 30])).unwrap().deletes;
+        next.append(parse_row_list_as_deletes::<u32>(raw_rows(&[20, 30])).unwrap());
         next.mark_initial();
         combined.append(next);
         assert!(!combined.is_initial()); // append does not import other's flag
         combined.mark_initial();
         combined.append(TableUpdate::default());
         assert!(combined.is_initial()); // append does not clear our flag
-        assert_eq!(values(&combined.inserts), [1, 2, 3, 4]);
-        assert_eq!(values(&combined.deletes), [10, 20, 30]);
+        assert_eq!(values(combined.inserts()), [1, 2, 3, 4]);
+        assert_eq!(values(combined.deletes()), [10, 20, 30]);
     }
 
     #[test]
     fn empty_sides_keep_capacity_and_empty_snapshots_still_mark_present() {
         let mut combined = TableUpdate::<u32>::default();
-        combined.inserts.reserve(16);
-        combined.deletes.reserve(16);
-        let inserts = (combined.inserts.as_ptr(), combined.inserts.capacity());
-        let deletes = (combined.deletes.as_ptr(), combined.deletes.capacity());
+        combined.lists_mut().inserts.reserve(16);
+        combined.lists_mut().deletes.reserve(16);
+        let inserts = (combined.inserts().as_ptr(), combined.lists_mut().inserts.capacity());
+        let deletes = (combined.deletes().as_ptr(), combined.lists_mut().deletes.capacity());
         combined.append(parse_row_list_as_inserts::<u32>(raw_rows(&[])).unwrap());
-        assert_eq!((combined.inserts.as_ptr(), combined.inserts.capacity()), inserts);
-        assert_eq!((combined.deletes.as_ptr(), combined.deletes.capacity()), deletes);
+        assert_eq!(
+            (combined.inserts().as_ptr(), combined.lists_mut().inserts.capacity()),
+            inserts
+        );
+        assert_eq!(
+            (combined.deletes().as_ptr(), combined.lists_mut().deletes.capacity()),
+            deletes
+        );
         combined.mark_initial();
         assert!(combined.is_initial());
         assert!(combined.is_empty());
         let incoming = parse_row_list_as_inserts::<u32>(raw_rows(&[1])).unwrap();
-        let allocation = incoming.inserts.as_ptr();
+        let allocation = incoming.inserts().as_ptr();
         combined.append(incoming);
-        assert_eq!(combined.inserts.as_ptr(), allocation); // adopt even if empty destination reserved
-        assert_eq!((combined.deletes.as_ptr(), combined.deletes.capacity()), deletes);
+        assert_eq!(combined.inserts().as_ptr(), allocation); // adopt even if empty destination reserved
+        assert_eq!(
+            (combined.deletes().as_ptr(), combined.lists_mut().deletes.capacity()),
+            deletes
+        );
     }
 
     #[test]
@@ -545,11 +723,11 @@ mod table_update_append_tests {
         let mut combined = TableUpdate::default();
         for _ in 0..2 {
             let mut update = TableUpdate::default();
-            update.inserts.push(WithBsatn {
+            update.lists_mut().inserts.push(WithBsatn {
                 bsatn: Default::default(),
                 row: Row(Arc::clone(&drops)),
             });
-            update.deletes.push(WithBsatn {
+            update.lists_mut().deletes.push(WithBsatn {
                 bsatn: Default::default(),
                 row: Row(Arc::clone(&drops)),
             });
@@ -617,8 +795,8 @@ mod row_byte_retention_tests {
         let mut parsed = parse_row_list_as_inserts::<u32>(tracked_rows(&[10, 20, 30], &drops)).unwrap();
         parsed.mark_initial();
         assert!(parsed.is_initial());
-        check_policy(&parsed.inserts, &drops);
-        let borrowed = crate::InitialRows::new(&parsed.inserts);
+        check_policy(parsed.inserts(), &drops);
+        let borrowed = crate::InitialRows::new(parsed.inserts());
         assert_eq!(borrowed.iter().copied().collect::<Vec<_>>(), [10, 20, 30]);
         drop(parsed);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -628,8 +806,8 @@ mod row_byte_retention_tests {
     fn parsed_delete_rows_follow_the_same_retention_policy() {
         let drops = Arc::new(AtomicUsize::new(0));
         let parsed = parse_row_list_as_deletes::<u32>(tracked_rows(&[10, 20], &drops)).unwrap();
-        check_policy(&parsed.deletes, &drops);
-        assert_eq!(parsed.deletes.iter().map(|row| row.row).collect::<Vec<_>>(), [10, 20]);
+        check_policy(parsed.deletes(), &drops);
+        assert_eq!(parsed.deletes().iter().map(|row| row.row).collect::<Vec<_>>(), [10, 20]);
         drop(parsed);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
@@ -645,7 +823,7 @@ mod row_byte_retention_tests {
         }
         let raw = BsatnRowList::new(RowSizeHint::RowOffsets(offsets.into()), data.into());
         let parsed = parse_row_list_as_inserts::<String>(raw).unwrap();
-        for (row, expected) in parsed.inserts.iter().zip(expected) {
+        for (row, expected) in parsed.inserts().iter().zip(expected) {
             assert_eq!(row.row, expected);
             if cfg!(any(feature = "client-cache", feature = "retain-row-bytes")) {
                 assert_eq!(row.bsatn.as_ref(), bsatn::to_vec(expected).unwrap());
@@ -653,7 +831,7 @@ mod row_byte_retention_tests {
                 assert!(row.bsatn.is_empty());
             }
         }
-        assert_eq!(parsed.inserts.len(), expected.len());
+        assert_eq!(parsed.inserts().len(), expected.len());
     }
 
     #[test]
@@ -663,16 +841,16 @@ mod row_byte_retention_tests {
             Bytes::from_static(&[0xff, 7, 0, 0, 0]),
         );
         let parsed = parse_row_list_as_inserts::<u32>(rows).unwrap();
-        assert_eq!(parsed.inserts.len(), 1);
-        assert_eq!(parsed.inserts[0].row, 7);
+        assert_eq!(parsed.inserts().len(), 1);
+        assert_eq!(parsed.inserts()[0].row, 7);
 
         // The offset count, not the payload length, distinguishes a unit row
         // from an empty table update.
         let unit = BsatnRowList::new(RowSizeHint::RowOffsets([0].into()), Bytes::new());
-        assert_eq!(parse_row_list_as_inserts::<()>(unit).unwrap().inserts.len(), 1);
+        assert_eq!(parse_row_list_as_inserts::<()>(unit).unwrap().inserts().len(), 1);
         assert!(parse_row_list_as_inserts::<()>(BsatnRowList::default())
             .unwrap()
-            .inserts
+            .inserts()
             .is_empty());
     }
 
@@ -689,8 +867,8 @@ mod row_byte_retention_tests {
             .into_boxed_slice(),
         })
         .unwrap();
-        check_policy(&parsed.inserts, &inserts);
-        check_policy(&parsed.deletes, &deletes);
+        check_policy(parsed.inserts(), &inserts);
+        check_policy(parsed.deletes(), &deletes);
         drop(parsed);
         assert_eq!(inserts.load(Ordering::Relaxed), 1);
         assert_eq!(deletes.load(Ordering::Relaxed), 1);
@@ -704,7 +882,7 @@ mod row_byte_retention_tests {
             .into_boxed_slice(),
         })
         .unwrap();
-        check_policy(&parsed.inserts, &events);
+        check_policy(parsed.inserts(), &events);
         let applied = parsed.into_event_diff();
         assert_eq!(applied.inserts().copied().collect::<Vec<_>>(), [30, 40]);
         drop(parsed);
@@ -734,6 +912,7 @@ mod row_byte_retention_tests {
         let rows = BsatnRowList::new(RowSizeHint::RowOffsets([0].into()), bytes);
         let parsed = parse_row_list_as_inserts::<(String, Vec<u32>)>(rows)
             .unwrap()
+            .lists_mut()
             .inserts
             .pop()
             .unwrap();

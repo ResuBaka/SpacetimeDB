@@ -157,6 +157,10 @@ pub struct TableAppliedDiff<'r, Row> {
 
 enum AppliedEvents<'r, Row> {
     Lists(EventLists<'r, Row>),
+    // Initial listeners consume the original vector. Only the on_insert
+    // fallback needs to iterate it; neither path needs one RowEvent per row.
+    #[cfg(not(feature = "client-cache"))]
+    InitialInserts(&'r Vec<WithBsatn<Row>>),
     // Keep the wire rows borrowed through matching and callback dispatch.
     // Until a projection actually matches, these are ordinary delete/insert events.
     #[cfg(not(feature = "client-cache"))]
@@ -226,7 +230,15 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
 
     fn from_raw(diff: &'r TableUpdate<Row>) -> Self {
         #[cfg(not(feature = "client-cache"))]
-        if let ([old], [new]) = (&diff.deletes[..], &diff.inserts[..])
+        if let Some(inserts) = diff.initial_rows()
+            && diff.deletes().is_empty()
+        {
+            return Self {
+                events: AppliedEvents::InitialInserts(inserts),
+            };
+        }
+        #[cfg(not(feature = "client-cache"))]
+        if let ([old], [new]) = (diff.deletes(), diff.inserts())
             && !diff.is_initial()
         {
             return Self {
@@ -239,11 +251,19 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
         }
         Self {
             events: AppliedEvents::Lists(EventLists {
-                deletes: diff.deletes.iter().map(|row| (row.bsatn.as_ref(), &row.row)).collect(),
-                inserts: diff.inserts.iter().map(|row| (row.bsatn.as_ref(), &row.row)).collect(),
+                deletes: diff
+                    .deletes()
+                    .iter()
+                    .map(|row| (row.bsatn.as_ref(), &row.row))
+                    .collect(),
+                inserts: diff
+                    .inserts()
+                    .iter()
+                    .map(|row| (row.bsatn.as_ref(), &row.row))
+                    .collect(),
                 update_deletes: Vec::new(),
                 update_inserts: Vec::new(),
-                initial_rows: diff.is_initial().then_some(&diff.inserts),
+                initial_rows: diff.initial_rows(),
             }),
         }
     }
@@ -252,6 +272,8 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
     pub fn with_updates_by_pk<Pk: Eq + Hash>(mut self, derive_pk: impl Fn(&Row) -> &Pk) -> Self {
         match &mut self.events {
             AppliedEvents::Lists(lists) => lists.derive_updates(derive_pk),
+            #[cfg(not(feature = "client-cache"))]
+            AppliedEvents::InitialInserts(_) => {}
             #[cfg(not(feature = "client-cache"))]
             AppliedEvents::LivePair { old, new, matched } => {
                 if !*matched {
@@ -271,6 +293,8 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
                     && lists.update_inserts.is_empty()
             }
             #[cfg(not(feature = "client-cache"))]
+            AppliedEvents::InitialInserts(rows) => rows.is_empty(),
+            #[cfg(not(feature = "client-cache"))]
             AppliedEvents::LivePair { .. } => false,
         }
     }
@@ -285,7 +309,7 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
                 matched: false,
             } => (std::slice::from_ref(old), std::slice::from_ref(new)),
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::LivePair { .. } => (&[], &[]),
+            AppliedEvents::InitialInserts(_) | AppliedEvents::LivePair { .. } => (&[], &[]),
         }
     }
 
@@ -294,7 +318,16 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
     }
 
     pub(super) fn inserts(&self) -> impl '_ + Iterator<Item = &'r Row> {
-        self.unmatched().1.iter().map(|(_, row)| *row)
+        let inserts = self.unmatched().1.iter().map(|(_, row)| *row);
+        #[cfg(not(feature = "client-cache"))]
+        let inserts = {
+            let rows = match &self.events {
+                AppliedEvents::InitialInserts(rows) => rows.as_slice(),
+                _ => &[],
+            };
+            inserts.chain(rows.iter().map(|row| &row.row))
+        };
+        inserts
     }
 
     pub(super) fn updates(&self) -> impl '_ + Iterator<Item = (&'r Row, &'r Row)> {
@@ -307,7 +340,7 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
                 matched: true,
             } => (std::slice::from_ref(&old.1), std::slice::from_ref(&new.1)),
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::LivePair { .. } => (&[][..], &[][..]),
+            AppliedEvents::InitialInserts(_) | AppliedEvents::LivePair { .. } => (&[][..], &[][..]),
         };
         old.iter().copied().zip(new.iter().copied())
     }
@@ -315,6 +348,8 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
     pub(super) fn initial_rows(&self) -> Option<&'r Vec<WithBsatn<Row>>> {
         match &self.events {
             AppliedEvents::Lists(lists) => lists.initial_rows,
+            #[cfg(not(feature = "client-cache"))]
+            AppliedEvents::InitialInserts(rows) => Some(rows),
             #[cfg(not(feature = "client-cache"))]
             AppliedEvents::LivePair { .. } => None,
         }
@@ -436,8 +471,8 @@ mod applied_diff_tests {
             for shape in ["reversed", "miss", "duplicates"] {
                 let mut update = TableUpdate::default();
                 let key = |n| if shape == "duplicates" { n % 2 } else { n };
-                update.deletes = (0..deletes).map(|i| row(key(i), i)).collect();
-                update.inserts = (0..inserts)
+                update.lists_mut().deletes = (0..deletes).map(|i| row(key(i), i)).collect();
+                update.lists_mut().inserts = (0..inserts)
                     .rev()
                     .map(|i| row(if shape == "miss" { deletes + i } else { key(i) }, i))
                     .collect();
@@ -474,15 +509,15 @@ mod applied_diff_tests {
         assert!(initial.initial_rows().unwrap().is_empty());
 
         let mut live = TableUpdate::default();
-        live.inserts.push(row(1, 10));
+        live.lists_mut().inserts.push(row(1, 10));
         assert!(live.has_changes());
         assert!(TableAppliedDiff::from_raw(&live).has_changes());
         assert!(live.into_event_diff().has_changes());
-        live.inserts.clear();
-        live.deletes.push(row(1, 10));
+        live.lists_mut().inserts.clear();
+        live.lists_mut().deletes.push(row(1, 10));
         assert!(live.has_changes());
         assert!(TableAppliedDiff::from_raw(&live).has_changes());
-        live.inserts.push(row(1, 20));
+        live.lists_mut().inserts.push(row(1, 20));
         let applied = TableAppliedDiff::from_raw(&live).with_updates_by_pk(|row| &row.id);
         assert!(applied.inserts().next().is_none() && applied.deletes().next().is_none());
         assert!(applied.has_changes(), "update-only diffs must be dispatched");
@@ -491,20 +526,20 @@ mod applied_diff_tests {
     #[test]
     fn derives_updates_with_duplicate_and_unmatched_primary_keys() {
         let mut update = TableUpdate::default();
-        update.deletes = vec![row(1, 10), row(1, 11), row(2, 20)];
-        update.inserts = vec![row(1, 12), row(3, 30)];
+        update.lists_mut().deletes = vec![row(1, 10), row(1, 11), row(2, 20)];
+        update.lists_mut().inserts = vec![row(1, 12), row(3, 30)];
 
         let applied = TableAppliedDiff::from_raw(&update).with_updates_by_pk(|row| &row.id);
 
         assert_eq!(
             applied.updates().collect::<Vec<_>>(),
-            vec![(&update.deletes[0].row, &update.inserts[0].row)]
+            vec![(&update.deletes()[0].row, &update.inserts()[0].row)]
         );
         assert_eq!(
             applied.deletes().collect::<Vec<_>>(),
-            vec![&update.deletes[1].row, &update.deletes[2].row]
+            vec![&update.deletes()[1].row, &update.deletes()[2].row]
         );
-        assert_eq!(applied.inserts().collect::<Vec<_>>(), vec![&update.inserts[1].row]);
+        assert_eq!(applied.inserts().collect::<Vec<_>>(), vec![&update.inserts()[1].row]);
     }
 
     #[test]
@@ -512,9 +547,9 @@ mod applied_diff_tests {
         for delete_only in [false, true] {
             let mut update = TableUpdate::default();
             let rows = if delete_only {
-                &mut update.deletes
+                &mut update.lists_mut().deletes
             } else {
-                &mut update.inserts
+                &mut update.lists_mut().inserts
             };
             rows.extend([row(2, 10), row(1, 11)]);
             let applied = TableAppliedDiff::from_raw(&update).with_updates_by_pk::<u32>(|_| panic!("unneeded lookup"));
@@ -538,10 +573,16 @@ mod applied_diff_tests {
         for extra_deletes in [0, 4, 5] {
             for extra_inserts in [0, 4, 5] {
                 let mut update = TableUpdate::default();
-                update.deletes = vec![row(1, 10), row(7, 70), row(2, 20), row(1, 11)];
-                update.inserts = vec![row(2, 21), row(1, 12), row(1, 13), row(1, 14)];
-                update.deletes.extend((0..extra_deletes).map(|i| row(100 + i, 100 + i)));
-                update.inserts.extend((0..extra_inserts).map(|i| row(200 + i, 200 + i)));
+                update.lists_mut().deletes = vec![row(1, 10), row(7, 70), row(2, 20), row(1, 11)];
+                update.lists_mut().inserts = vec![row(2, 21), row(1, 12), row(1, 13), row(1, 14)];
+                update
+                    .lists_mut()
+                    .deletes
+                    .extend((0..extra_deletes).map(|i| row(100 + i, 100 + i)));
+                update
+                    .lists_mut()
+                    .inserts
+                    .extend((0..extra_inserts).map(|i| row(200 + i, 200 + i)));
                 let diff = TableAppliedDiff::from_raw(&update).with_updates_by_pk(|r| &r.id);
                 assert!(diff
                     .updates()
@@ -562,21 +603,21 @@ mod applied_diff_tests {
     #[test]
     fn single_pair_with_different_keys_remains_separate() {
         let mut update = TableUpdate::default();
-        update.deletes.push(row(1, 10));
-        update.inserts.push(row(2, 20));
+        update.lists_mut().deletes.push(row(1, 10));
+        update.lists_mut().inserts.push(row(2, 20));
         let diff = TableAppliedDiff::from_raw(&update).with_updates_by_pk(|r| &r.id);
         assert_eq!(diff.updates().count(), 0);
-        assert!(diff.deletes().eq([&update.deletes[0].row]));
-        assert!(diff.inserts().eq([&update.inserts[0].row]));
+        assert!(diff.deletes().eq([&update.deletes()[0].row]));
+        assert!(diff.inserts().eq([&update.inserts()[0].row]));
     }
 
     #[test]
     fn live_pair_borrows_original_rows_and_only_matches_on_request() {
         let mut update = TableUpdate::default();
-        update.deletes.push(row(7, 10));
-        update.inserts.push(row(7, 20));
-        let old = &update.deletes[0].row;
-        let new = &update.inserts[0].row;
+        update.lists_mut().deletes.push(row(7, 10));
+        update.lists_mut().inserts.push(row(7, 20));
+        let old = &update.deletes()[0].row;
+        let new = &update.inserts()[0].row;
         let diff = TableAppliedDiff::from_raw(&update);
         assert!(std::ptr::eq(diff.deletes().next().unwrap(), old));
         assert!(std::ptr::eq(diff.inserts().next().unwrap(), new));
@@ -593,15 +634,42 @@ mod applied_diff_tests {
     }
 
     #[test]
+    fn initial_inserts_keep_order_and_duplicates_for_row_listeners() {
+        let mut update = TableUpdate::default();
+        update.lists_mut().inserts = vec![row(2, 1), row(1, 2), row(2, 3), row(2, 1)];
+        update.append(TableUpdate::default());
+        update.mark_initial();
+        let diff = TableAppliedDiff::from_raw(&update).with_updates_by_pk::<u32>(|_| panic!("no deletes"));
+        assert!(!diff.is_empty());
+        assert!(std::ptr::eq(
+            diff.initial_rows().unwrap(),
+            update.initial_rows().unwrap()
+        ));
+        #[cfg(not(feature = "client-cache"))]
+        assert!(matches!(diff.events, AppliedEvents::InitialInserts(_)));
+        assert!(diff
+            .inserts()
+            .map(std::ptr::from_ref)
+            .eq(update.inserts().iter().map(|v| std::ptr::from_ref(&v.row))));
+        assert_eq!((diff.deletes().count(), diff.updates().count()), (0, 0));
+    }
+
+    #[test]
     fn initial_diff_keeps_its_source_even_when_rows_pair() {
         let mut update = TableUpdate::default();
         update.append(TableUpdate::default());
-        update.deletes.push(row(7, 10));
-        update.inserts.push(row(7, 20));
+        update.lists_mut().deletes.push(row(7, 10));
+        update.lists_mut().inserts.push(row(7, 20));
         update.mark_initial();
         let diff = TableAppliedDiff::from_raw(&update).with_updates_by_pk(|r| &r.id);
-        assert!(std::ptr::eq(diff.initial_rows().unwrap(), &update.inserts));
-        assert!(diff.updates().eq([(&update.deletes[0].row, &update.inserts[0].row)]));
+        assert!(std::ptr::eq(
+            diff.initial_rows().unwrap(),
+            update.initial_rows().unwrap()
+        ));
+        assert!(diff
+            .updates()
+            .eq([(&update.deletes()[0].row, &update.inserts()[0].row)]));
+        assert_eq!((diff.deletes().count(), diff.inserts().count()), (0, 0));
     }
 
     #[test]
@@ -609,8 +677,8 @@ mod applied_diff_tests {
         const ROW_COUNT: u32 = 256;
 
         let mut update = TableUpdate::default();
-        update.deletes = (0..ROW_COUNT).map(|id| row(id, id)).collect();
-        update.inserts = (0..ROW_COUNT).rev().map(|id| row(id, id + 1)).collect();
+        update.lists_mut().deletes = (0..ROW_COUNT).map(|id| row(id, id)).collect();
+        update.lists_mut().inserts = (0..ROW_COUNT).rev().map(|id| row(id, id + 1)).collect();
 
         let projection_count = Cell::new(0);
         let applied = TableAppliedDiff::from_raw(&update).with_updates_by_pk(|row| {
@@ -683,8 +751,8 @@ mod cached_tests {
     fn disabling_deduplication_preserves_duplicate_events_but_not_cache_rows() {
         let mut cache = TableCache::default();
         let mut update = TableUpdate::default();
-        update.inserts.push(row(1));
-        update.inserts.push(row(1));
+        update.lists_mut().inserts.push(row(1));
+        update.lists_mut().inserts.push(row(1));
 
         let applied = cache.apply_diff_without_ref_counts(&update);
 
@@ -693,7 +761,7 @@ mod cached_tests {
         assert!(matches!(cache.entries, TableEntries::Uncounted(_)));
 
         let mut delete = TableUpdate::default();
-        delete.deletes.push(row(1));
+        delete.lists_mut().deletes.push(row(1));
         let applied = cache.apply_diff_without_ref_counts(&delete);
         assert_eq!(applied.deletes().copied().collect::<Vec<_>>(), vec![1]);
         assert!(cache.entries.is_empty());
@@ -703,8 +771,8 @@ mod cached_tests {
     fn disabling_deduplication_releases_existing_ref_counts() {
         let mut cache = TableCache::default();
         let mut update = TableUpdate::default();
-        update.inserts.push(row(1));
-        update.inserts.push(row(1));
+        update.lists_mut().inserts.push(row(1));
+        update.lists_mut().inserts.push(row(1));
         cache.apply_diff(&update);
 
         let TableEntries::RefCounted(entries) = &cache.entries else {
@@ -723,15 +791,15 @@ mod cached_tests {
     fn disabling_deduplication_preserves_duplicate_updates() {
         let mut cache = TableCache::default();
         let mut initial = TableUpdate::default();
-        initial.inserts.push(row(1));
-        initial.inserts.push(row(1));
+        initial.lists_mut().inserts.push(row(1));
+        initial.lists_mut().inserts.push(row(1));
         cache.apply_diff_without_ref_counts(&initial);
 
         let mut update = TableUpdate::default();
-        update.deletes.push(row(1));
-        update.deletes.push(row(1));
-        update.inserts.push(row(2));
-        update.inserts.push(row(2));
+        update.lists_mut().deletes.push(row(1));
+        update.lists_mut().deletes.push(row(1));
+        update.lists_mut().inserts.push(row(2));
+        update.lists_mut().inserts.push(row(2));
         let applied = cache.apply_diff_without_ref_counts(&update).with_updates_by_pk(|_| &());
 
         assert_eq!(
@@ -744,8 +812,8 @@ mod cached_tests {
     fn insert_delete_pair_suppresses_the_insert_event() {
         let mut cache = TableCache::default();
         let mut update = TableUpdate::default();
-        update.inserts.push(row(1));
-        update.deletes.push(row(1));
+        update.lists_mut().inserts.push(row(1));
+        update.lists_mut().deletes.push(row(1));
 
         let applied = cache.apply_diff(&update);
 
@@ -760,8 +828,8 @@ mod cached_tests {
 
         let mut cache = TableCache::default();
         let mut update = TableUpdate::default();
-        update.inserts = (0..ROW_COUNT).map(row_u16).collect();
-        update.deletes = (0..ROW_COUNT).rev().map(row_u16).collect();
+        update.lists_mut().inserts = (0..ROW_COUNT).map(row_u16).collect();
+        update.lists_mut().deletes = (0..ROW_COUNT).rev().map(row_u16).collect();
 
         let applied = cache.apply_diff(&update);
 
@@ -784,14 +852,14 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
         };
 
         let mut deleted_rows = Vec::new();
-        for delete in &diff.deletes {
+        for delete in diff.deletes() {
             if entries.remove(&delete.bsatn).is_some() {
                 deleted_rows.push(&delete.row);
             }
         }
 
         let mut inserted_rows = Vec::new();
-        for insert in &diff.inserts {
+        for insert in diff.inserts() {
             match entries.entry(insert.bsatn.clone()) {
                 Entry::Occupied(mut entry) => {
                     entry.insert(insert.row.clone());
@@ -889,13 +957,13 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
         // Inserts must be applied before deletes to avoid the panic in `handle_delete`
         // and to avoid duplicate index insertion errors.
         let mut insert_events = <_>::default();
-        for insert in &diff.inserts {
+        for insert in diff.inserts() {
             self.handle_insert(&mut insert_events, insert);
         }
 
         // Apply all deletes and collect all `ref_count -> 0` events.
         let mut delete_events = <_>::default();
-        for delete in &diff.deletes {
+        for delete in diff.deletes() {
             self.handle_delete(&mut delete_events, delete);
         }
 
@@ -922,7 +990,7 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
                 inserts: insert_events,
                 update_deletes: Vec::new(),
                 update_inserts: Vec::new(),
-                initial_rows: diff.is_initial().then_some(&diff.inserts),
+                initial_rows: diff.initial_rows(),
             }),
         }
     }
@@ -1467,9 +1535,9 @@ mod tests {
     #[test]
     fn cacheless_mode_preserves_all_row_events() {
         let mut update = TableUpdate::default();
-        update.inserts.push(row(1));
-        update.inserts.push(row(1));
-        update.deletes.push(row(1));
+        update.lists_mut().inserts.push(row(1));
+        update.lists_mut().inserts.push(row(1));
+        update.lists_mut().deletes.push(row(1));
 
         let applied = TableAppliedDiff::from_raw(&update);
 
@@ -1493,10 +1561,10 @@ mod tests {
     #[test]
     fn cacheless_mode_derives_updates_without_tracking_rows() {
         let mut update = TableUpdate::default();
-        update.deletes.push(pk_row(1, 10));
-        update.deletes.push(pk_row(1, 10));
-        update.inserts.push(pk_row(1, 20));
-        update.inserts.push(pk_row(1, 20));
+        update.lists_mut().deletes.push(pk_row(1, 10));
+        update.lists_mut().deletes.push(pk_row(1, 10));
+        update.lists_mut().inserts.push(pk_row(1, 20));
+        update.lists_mut().inserts.push(pk_row(1, 20));
         let applied = TableAppliedDiff::from_raw(&update).with_updates_by_pk(|row| &row.id);
         assert_eq!(
             applied.updates().collect::<Vec<_>>(),
@@ -1522,14 +1590,14 @@ mod tests {
         };
         let mut parsed =
             crate::spacetime_module::parse_row_list_as_inserts::<(u32, u32)>(raw(&[(1, 20), (3, 30)])).unwrap();
-        parsed.deletes = crate::spacetime_module::parse_row_list_as_deletes::<(u32, u32)>(raw(&[(1, 10), (2, 11)]))
-            .unwrap()
-            .deletes;
+        parsed.append(
+            crate::spacetime_module::parse_row_list_as_deletes::<(u32, u32)>(raw(&[(1, 10), (2, 11)])).unwrap(),
+        );
         #[cfg(not(feature = "retain-row-bytes"))]
         assert!(parsed
-            .inserts
+            .inserts()
             .iter()
-            .chain(&parsed.deletes)
+            .chain(parsed.deletes())
             .all(|row| row.bsatn.is_empty()));
         let applied = TableAppliedDiff::from_raw(&parsed).with_updates_by_pk(|row| &row.0);
         assert_eq!(applied.updates().collect::<Vec<_>>(), [(&(1, 10), &(1, 20))]);

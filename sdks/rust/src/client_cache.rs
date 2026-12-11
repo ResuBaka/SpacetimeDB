@@ -167,8 +167,9 @@ enum AppliedEvents<'r, Row> {
     LivePair {
         old: RowEvent<'r, Row>,
         new: RowEvent<'r, Row>,
-        matched: bool,
     },
+    #[cfg(not(feature = "client-cache"))]
+    Update((&'r Row, &'r Row)),
 }
 
 struct EventLists<'r, Row> {
@@ -176,12 +177,8 @@ struct EventLists<'r, Row> {
     deletes: RowEventList<'r, Row>,
     /// The semantic inserts, or raw inserts when row deduplication is disabled.
     inserts: RowEventList<'r, Row>,
-    /// The delete part of the unique set of semantic updates from the client cache.
-    /// For every element in this list there is a corresponding one in `update_inserts`.
-    update_deletes: Vec<&'r Row>,
-    /// The insert part of the unique set of semantic updates from the client cache.
-    /// For every element in this list there is a corresponding one in `update_deletes`.
-    update_inserts: Vec<&'r Row>,
+    /// Old and new rows in callback order. A match always contributes both.
+    updates: Vec<(&'r Row, &'r Row)>,
     // Keep the Vec reference (not a slice) for safe Any type erasure when
     // invoking borrowed initial callbacks, without allocating a row/ref vector.
     initial_rows: Option<&'r Vec<WithBsatn<Row>>>,
@@ -192,8 +189,7 @@ impl<Row> Default for EventLists<'_, Row> {
         Self {
             deletes: <_>::default(),
             inserts: <_>::default(),
-            update_deletes: <_>::default(),
-            update_inserts: <_>::default(),
+            updates: <_>::default(),
             initial_rows: None,
         }
     }
@@ -245,7 +241,6 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
                 events: AppliedEvents::LivePair {
                     old: (old.bsatn.as_ref(), &old.row),
                     new: (new.bsatn.as_ref(), &new.row),
-                    matched: false,
                 },
             };
         }
@@ -261,8 +256,7 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
                     .iter()
                     .map(|row| (row.bsatn.as_ref(), &row.row))
                     .collect(),
-                update_deletes: Vec::new(),
-                update_inserts: Vec::new(),
+                updates: Vec::new(),
                 initial_rows: diff.initial_rows(),
             }),
         }
@@ -273,11 +267,11 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
         match &mut self.events {
             AppliedEvents::Lists(lists) => lists.derive_updates(derive_pk),
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::InitialInserts(_) => {}
+            AppliedEvents::InitialInserts(_) | AppliedEvents::Update(_) => {}
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::LivePair { old, new, matched } => {
-                if !*matched {
-                    *matched = derive_pk(old.1) == derive_pk(new.1);
+            AppliedEvents::LivePair { old, new } => {
+                if derive_pk(old.1) == derive_pk(new.1) {
+                    self.events = AppliedEvents::Update((old.1, new.1));
                 }
             }
         }
@@ -287,15 +281,12 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
     pub(super) fn is_empty(&self) -> bool {
         match &self.events {
             AppliedEvents::Lists(lists) => {
-                lists.deletes.is_empty()
-                    && lists.inserts.is_empty()
-                    && lists.update_deletes.is_empty()
-                    && lists.update_inserts.is_empty()
+                lists.deletes.is_empty() && lists.inserts.is_empty() && lists.updates.is_empty()
             }
             #[cfg(not(feature = "client-cache"))]
             AppliedEvents::InitialInserts(rows) => rows.is_empty(),
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::LivePair { .. } => false,
+            AppliedEvents::LivePair { .. } | AppliedEvents::Update(_) => false,
         }
     }
 
@@ -303,13 +294,9 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
         match &self.events {
             AppliedEvents::Lists(lists) => (&lists.deletes, &lists.inserts),
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::LivePair {
-                old,
-                new,
-                matched: false,
-            } => (std::slice::from_ref(old), std::slice::from_ref(new)),
+            AppliedEvents::LivePair { old, new } => (std::slice::from_ref(old), std::slice::from_ref(new)),
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::InitialInserts(_) | AppliedEvents::LivePair { .. } => (&[], &[]),
+            AppliedEvents::InitialInserts(_) | AppliedEvents::Update(_) => (&[], &[]),
         }
     }
 
@@ -331,18 +318,14 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
     }
 
     pub(super) fn updates(&self) -> impl '_ + Iterator<Item = (&'r Row, &'r Row)> {
-        let (old, new) = match &self.events {
-            AppliedEvents::Lists(lists) => (&lists.update_deletes[..], &lists.update_inserts[..]),
+        let updates = match &self.events {
+            AppliedEvents::Lists(lists) => lists.updates.as_slice(),
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::LivePair {
-                old,
-                new,
-                matched: true,
-            } => (std::slice::from_ref(&old.1), std::slice::from_ref(&new.1)),
+            AppliedEvents::Update(pair) => std::slice::from_ref(pair),
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::InitialInserts(_) | AppliedEvents::LivePair { .. } => (&[][..], &[][..]),
+            AppliedEvents::InitialInserts(_) | AppliedEvents::LivePair { .. } => &[],
         };
-        old.iter().copied().zip(new.iter().copied())
+        updates.iter().copied()
     }
 
     pub(super) fn initial_rows(&self) -> Option<&'r Vec<WithBsatn<Row>>> {
@@ -351,7 +334,7 @@ impl<'r, Row> TableAppliedDiff<'r, Row> {
             #[cfg(not(feature = "client-cache"))]
             AppliedEvents::InitialInserts(rows) => Some(rows),
             #[cfg(not(feature = "client-cache"))]
-            AppliedEvents::LivePair { .. } => None,
+            AppliedEvents::LivePair { .. } | AppliedEvents::Update(_) => None,
         }
     }
 }
@@ -366,8 +349,7 @@ impl<'r, Row> EventLists<'r, Row> {
 
         if let ([(_, old)], [(_, new)]) = (&self.deletes[..], &self.inserts[..]) {
             if derive_pk(old) == derive_pk(new) {
-                self.update_deletes.push(old);
-                self.update_inserts.push(new);
+                self.updates.push((old, new));
                 self.deletes.clear();
                 self.inserts.clear();
             }
@@ -384,8 +366,7 @@ impl<'r, Row> EventLists<'r, Row> {
                 let Some(i) = self.deletes.iter().position(|(_, old)| derive_pk(old) == key) else {
                     return true;
                 };
-                self.update_deletes.push(self.deletes.remove(i).1);
-                self.update_inserts.push(new);
+                self.updates.push((self.deletes.remove(i).1, new));
                 false
             });
             return;
@@ -405,8 +386,7 @@ impl<'r, Row> EventLists<'r, Row> {
 
         let mut matched_deletes = vec![false; self.deletes.len()];
         let update_capacity = self.inserts.len().min(self.deletes.len());
-        self.update_deletes.reserve(update_capacity);
-        self.update_inserts.reserve(update_capacity);
+        self.updates.reserve(update_capacity);
         self.inserts.retain(|(_, insert_row)| {
             let insert_pk = derive_pk(insert_row);
             let Some(delete_index) = deletes_by_pk.get(insert_pk).copied() else {
@@ -419,8 +399,7 @@ impl<'r, Row> EventLists<'r, Row> {
             }
 
             matched_deletes[delete_index] = true;
-            self.update_deletes.push(self.deletes[delete_index].1);
-            self.update_inserts.push(insert_row);
+            self.updates.push((self.deletes[delete_index].1, insert_row));
             false
         });
 
@@ -609,6 +588,13 @@ mod applied_diff_tests {
         assert_eq!(diff.updates().count(), 0);
         assert!(diff.deletes().eq([&update.deletes()[0].row]));
         assert!(diff.inserts().eq([&update.inserts()[0].row]));
+
+        // A failed projection leaves both rows available for a later match.
+        let matched = diff.with_updates_by_pk(|_| &0u32);
+        assert!(matched
+            .updates()
+            .eq([(&update.deletes()[0].row, &update.inserts()[0].row)]));
+        assert_eq!((matched.deletes().count(), matched.inserts().count()), (0, 0));
     }
 
     #[test]
@@ -948,9 +934,9 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
     /// after taking into account rows' refcounts.
     ///
     /// The resulting [`TableAppliedDiff`] will contain only deletes and inserts.
-    /// Its `update_deletes` and `update_inserts` fields will be empty.
+    /// Its `updates` list will be empty.
     /// The caller should use [`TableAppliedDiff::with_updates_by_pk`] to merge delete/insert pairs
-    /// and populate the `update_*` fields.
+    /// and populate the `updates` list.
     fn apply_diff<'r>(&mut self, diff: &'r TableUpdate<Row>) -> TableAppliedDiff<'r, Row> {
         self.use_ref_counts(true);
         // Apply all inserts and collect all `ref_count: 0 -> 1` events.
@@ -988,8 +974,7 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
             events: AppliedEvents::Lists(EventLists {
                 deletes: delete_events,
                 inserts: insert_events,
-                update_deletes: Vec::new(),
-                update_inserts: Vec::new(),
+                updates: Vec::new(),
                 initial_rows: diff.initial_rows(),
             }),
         }

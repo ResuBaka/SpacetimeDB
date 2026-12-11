@@ -43,7 +43,7 @@ fn decode_frame(raw: &[u8], block_initial: bool) -> Result<ServerMessage, WsErro
         [SERVER_MSG_COMPRESSION_TAG_GZIP, bytes @ ..] => {
             let gzip = flate2::bufread::GzDecoder::new(bytes);
             if raw.len() <= 4096 {
-                decode_small_gzip(gzip, block_initial)
+                decode_small(gzip, "gzip", block_initial)
             } else {
                 decode_stream(gzip, "gzip", block_initial)
             }
@@ -56,7 +56,11 @@ fn decode_frame(raw: &[u8], block_initial: bool) -> Result<ServerMessage, WsErro
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let reader = zstd::stream::read::Decoder::with_buffer(bytes).map_err(decompress_error)?;
-                decode_stream(reader, "zstd", block_initial)
+                if raw.len() <= 4096 {
+                    decode_small(reader, "zstd", block_initial)
+                } else {
+                    decode_stream(reader, "zstd", block_initial)
+                }
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -74,28 +78,39 @@ fn decode_frame(raw: &[u8], block_initial: bool) -> Result<ServerMessage, WsErro
 
 // Small transactions usually fit in one slice. Never size this buffer from
 // the wire, and never return a decoded message before checking the trailer.
-fn decode_small_gzip(mut gzip: impl Read, block_initial: bool) -> Result<ServerMessage, WsError> {
+fn decode_small(mut reader: impl Read, scheme: &'static str, block_initial: bool) -> Result<ServerMessage, WsError> {
     let mut scratch = [0; 8192];
     let mut n = 0;
     while n < scratch.len() {
-        match gzip.read(&mut scratch[n..]) {
+        match reader.read(&mut scratch[n..]) {
             Ok(0) => {
-                return spacetimedb_sats::bsatn::from_slice(&scratch[..n])
-                    .map_err(|source| WsError::DeserializeMessage { source })
+                let bytes = &scratch[..n];
+                if scheme == "gzip" {
+                    return spacetimedb_sats::bsatn::from_slice(bytes)
+                        .map_err(|source| WsError::DeserializeMessage { source });
+                }
+                // For Zstd, use the slice fast path only on valid v2 transactions.
+                // Keep snapshot validation and errors on the streaming path.
+                if bytes.first() == Some(&4)
+                    && let Ok(msg) = spacetimedb_sats::bsatn::from_slice(bytes)
+                {
+                    return Ok(msg);
+                }
+                return decode_stream(bytes, scheme, block_initial);
             }
             Ok(count) => n += count,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 return Err(WsError::Decompress {
-                    scheme: "gzip",
+                    scheme,
                     source: Arc::new(e),
-                })
+                });
             }
         }
     }
     // A small compressed input may expand into a large snapshot. Feed the
     // prefix to the ordinary streaming decoder and continue the same member.
-    decode_stream(scratch.as_slice().chain(gzip), "gzip", block_initial)
+    decode_stream(scratch.as_slice().chain(reader), scheme, block_initial)
 }
 
 pub(crate) fn decode_reader(reader: impl Read, scheme: &'static str) -> Result<ServerMessage, WsError> {
@@ -135,6 +150,11 @@ struct Decoder<'a, R> {
 // Keep each allocation independently releasable by the generated parser.
 // A single Bytes sliced into many lists would still pin the entire field.
 const INITIAL_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+// Avoid heap growth and allocator retention for multi-MiB lists even when
+// they stay contiguous. Bound speculative mappings from untrusted lengths;
+// larger variable-width fields still grow incrementally as data arrives.
+#[cfg(not(target_arch = "wasm32"))]
+const INITIAL_MAP_BYTES: std::ops::RangeInclusive<usize> = 1024 * 1024..=16 * 1024 * 1024;
 
 // Generated parsers consume QueryRows synchronously but only pass one list at
 // a time to TableUpdate. Provide optional capacity hints for that call alone.
@@ -152,7 +172,14 @@ pub(crate) fn parse_initial<T>(rows: v2::QueryRows, parse: impl FnOnce(v2::Query
     }
     let mut hints = Vec::new();
     for group in rows.tables.chunk_by(|a, b| a.table == b.table) {
-        if group.len() < 2 || group[0].rows.num_bytes() < INITIAL_BLOCK_BYTES / 3 {
+        // A small result for the same table can precede the split list.
+        // Empty slices don't have a unique identity for matching the hint.
+        if group.len() < 2
+            || group[0].rows.num_bytes() == 0
+            || group
+                .iter()
+                .all(|entry| entry.rows.num_bytes() < INITIAL_BLOCK_BYTES / 3)
+        {
             continue;
         }
         let (RowSizeHint::FixedSize(width), first) = group[0].rows.clone().into_inner() else {
@@ -267,7 +294,7 @@ impl<R: Read> Decoder<'_, R> {
         // Keep even empty tables: their presence triggers initial callbacks.
         tables.push(v2::SingleTableRows {
             table,
-            rows: BsatnRowList::new(hint, self.bytes_of_len(len)?.into()),
+            rows: BsatnRowList::new(hint, self.initial_block(len)?),
         });
         Ok(())
     }
@@ -275,9 +302,10 @@ impl<R: Read> Decoder<'_, R> {
     // Releasing each anonymous mapping returns its pages immediately even
     // with an allocator that caches multi-MiB buffers across reconnects.
     fn initial_block(&mut self, len: usize) -> Result<bytes::Bytes, DecodeError> {
-        debug_assert!(len <= INITIAL_BLOCK_BYTES);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(mut map) = memmap2::MmapMut::map_anon(len) {
+        if INITIAL_MAP_BYTES.contains(&len)
+            && let Ok(mut map) = memmap2::MmapMut::map_anon(len)
+        {
             self.exact(&mut map)?;
             return Ok(bytes::Bytes::from_owner(map));
         }
@@ -507,6 +535,43 @@ mod tests {
         writer.finish().unwrap()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn small_zstd_validates_the_complete_stream_before_dispatch() {
+        fn frame(data: &[u8]) -> Vec<u8> {
+            let mut out = zstd::stream::write::Encoder::new(Vec::new(), -2).unwrap();
+            out.include_checksum(true).unwrap();
+            out.write_all(data).unwrap();
+            out.finish().unwrap()
+        }
+        let tx = bsatn::to_vec(&ServerMessage::TransactionUpdate(v2::TransactionUpdate {
+            query_sets: Box::default(),
+        }))
+        .unwrap();
+        let mut wire = vec![SERVER_MSG_COMPRESSION_TAG_ZSTD];
+        wire.extend(frame(&tx));
+        assert_eq!(bsatn::to_vec(&decode_for_connection(&wire).unwrap()).unwrap(), tx);
+        // The BSATN transaction is already complete. An error in the next
+        // concatenated member must still prevent delivery.
+        wire.extend(frame(&[0; 128]));
+        *wire.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            decode_for_connection(&wire),
+            Err(WsError::Decompress { scheme: "zstd", .. })
+        ));
+
+        let large = snapshot(vec![table("t", RowSizeHint::FixedSize(8), vec![0; 16384])]);
+        let mut wire = vec![SERVER_MSG_COMPRESSION_TAG_ZSTD];
+        wire.extend(frame(&large));
+        assert!(wire.len() < 4096);
+        assert_eq!(bsatn::to_vec(&decode_for_connection(&wire).unwrap()).unwrap(), large);
+        wire.pop();
+        assert!(matches!(
+            decode_for_connection(&wire),
+            Err(WsError::Decompress { scheme: "zstd", .. })
+        ));
+    }
+
     #[test]
     fn initial_blocks_preserve_order_duplicates_empty_and_variable_rows() {
         // 12 does not divide the block size. Distinct rows straddle the cut.
@@ -557,7 +622,10 @@ mod tests {
             return;
         }
         let count = INITIAL_BLOCK_BYTES / 8 + 1;
-        let raw = snapshot(vec![table("t", RowSizeHint::FixedSize(8), vec![0; count * 8])]);
+        let raw = snapshot(vec![
+            table("t", RowSizeHint::FixedSize(8), 42u64.to_le_bytes().to_vec()),
+            table("t", RowSizeHint::FixedSize(8), vec![0; count * 8]),
+        ]);
         let ServerMessage::SubscribeApplied(msg) = decode_for_connection(&gzip(&raw)).unwrap() else {
             panic!()
         };
@@ -569,15 +637,36 @@ mod tests {
             assert!(initial_capacity(&BsatnRowList::default()).is_none());
             update.append_initial_rows(first.rows).unwrap();
             let allocation = update.inserts().as_ptr();
-            assert_eq!(update.lists_mut().inserts.capacity(), count);
+            assert_eq!(update.lists_mut().inserts.capacity(), count + 1);
             assert!(INITIAL_CAPACITY.with(|hints| hints.borrow().is_empty()));
             for chunk in chunks {
                 update.append_initial_rows(chunk.rows).unwrap();
             }
-            assert_eq!(update.inserts().len(), count);
+            assert_eq!(update.inserts().len(), count + 1);
+            assert_eq!(update.inserts()[0].row, 42);
             assert_eq!(update.inserts().as_ptr(), allocation);
         });
         assert!(INITIAL_CAPACITY.try_with(|_| ()).is_err());
+    }
+
+    #[test]
+    fn contiguous_variable_list_preserves_offsets_and_rejects_late_failure() {
+        let len = INITIAL_BLOCK_BYTES + 1;
+        let mut raw = snapshot(vec![table(
+            "t",
+            RowSizeHint::RowOffsets([0, 3, 3, len as u64].into()),
+            vec![7; len],
+        )]);
+        let mut wire = gzip(&raw);
+        assert_eq!(bsatn::to_vec(&decode_for_connection(&wire).unwrap()).unwrap(), raw);
+        let crc = wire.len() - 8;
+        wire[crc] ^= 1;
+        assert!(matches!(decode_for_connection(&wire), Err(WsError::Decompress { .. })));
+        raw.pop();
+        assert!(matches!(
+            decode_for_connection(&gzip(&raw)),
+            Err(WsError::DeserializeMessage { .. })
+        ));
     }
 
     #[test]

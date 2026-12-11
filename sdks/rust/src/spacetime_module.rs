@@ -419,6 +419,15 @@ impl<Row> TableUpdate<Row> {
     }
 }
 
+// Share the wire-shape check across all generated row types.
+#[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+fn single_pair(rows: &[ws::v2::TableUpdateRows]) -> Option<(&[u8], &[u8])> {
+    let [ws::v2::TableUpdateRows::PersistentTable(rows)] = rows else {
+        return None;
+    };
+    Some((rows.deletes.single_row_slice()?, rows.inserts.single_row_slice()?))
+}
+
 impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
     /// Decode one initial query result into this table's accumulated inserts.
     /// Even an empty list means the table is present in the snapshot.
@@ -440,10 +449,7 @@ impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
     /// Parse `raw_updates` into a [`TableUpdate`].
     pub fn parse_table_update(raw_updates: ws::v2::TableUpdate) -> crate::Result<TableUpdate<Row>> {
         #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
-        if let [ws::v2::TableUpdateRows::PersistentTable(rows)] = &raw_updates.rows[..]
-            && let Some(old) = rows.deletes.single_row_slice()
-            && let Some(new) = rows.inserts.single_row_slice()
-        {
+        if let Some((old, new)) = single_pair(&raw_updates.rows) {
             return Ok(Self {
                 rows: TableRows::Pair(Box::new([
                     WithBsatn {

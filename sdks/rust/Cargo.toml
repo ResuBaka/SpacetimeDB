@@ -20,8 +20,8 @@ streaming-decompression = ["dep:memmap2"]
 simd-row-offsets = ["streaming-decompression", "dep:fearless_simd"]
 # Try bundled libdeflate for small native gzip frames; other targets keep the Rust decoder.
 native-small-gzip = ["streaming-decompression", "dep:libdeflater"]
-# Decode buffered bursts of short native WebSocket frames on Tokio's blocking
-# pool. Delivery stays in wire order. Capture and debug logging stay serial.
+# Offload large bursts of short native frames to Tokio's blocking pool.
+# Small bursts and overflow stay inline. All delivery stays in wire order.
 parallel-frame-decoding = []
 # Opt into Rustls for native WSS; otherwise use buffered native TLS.
 tokio-websockets-rustls = ["dep:tokio-rustls", "dep:rustls-platform-verifier", "tokio-websockets/rustls-bring-your-own-connector"]

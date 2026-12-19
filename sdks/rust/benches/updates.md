@@ -546,6 +546,75 @@ packed row lists: the gzip-only backlog grew 10.18%. Both versions used
 80-byte slots and released all measured backlog allocations when cleared.
 These figures do not predict process RSS or normal queue depth.
 
+#### Resident memory after parallel decoding
+
+The opt-in `parallel-frame-decoding` path previously submitted even pairs
+of buffered frames to Tokio's blocking pool. Each connection could have
+eight jobs outstanding. With multiple connections the pool could retain
+threads, decoder scratch and allocator pages long after callbacks finished.
+The SDK now offloads batches of at least 32 frames, with up to four decode
+jobs outstanding across connections in the process. This limits submitted
+work, not the thread count of Tokio's shared pool. Smaller batches and
+overflow run on the connection task after older batches. A connection that
+encounters a full pool yields after processing its batch.
+
+To separate this effect from row ownership, a Linux loopback probe used the
+regional bindings, native gzip, streaming decompression, the downstream
+WebSocket buffer patch and eight Tokio workers. The release executable used
+mimalloc v3 with `MIMALLOC_ALLOW_THP=0` and `MIMALLOC_PURGE_DELAY=0` and
+counted live requested Rust bytes with a global allocator wrapper. Nine
+connections received a synthetic identity, six subscription responses
+(the adapted Region 14 gzip snapshots on one connection, empty results on
+the others), then the same recorded transactions. Each pass ended with an
+empty subscription response per connection. Measurements began after all
+nine `on_applied` callbacks, with the sockets still open. RSS came from
+`/proc/PID/status`; the probe counted XP update callbacks and excluded
+application indexes, database writers, TLS and downstream clients.
+
+For the burst comparison each socket received all 124,637 live transactions
+in 500 writes per pass, repeated three times. The numbers below are ranges
+from two processes per build in alternating order. Post-pass RSS is the
+median of four samples roughly 100 ms apart after the third pass. Peak is
+the lifetime high-water mark (`VmHWM`). The baseline was `346fd8816` with
+parallel decoding enabled. All four clients counted 1,016,523 XP updates.
+
+| Nine simultaneous catch-ups, no pacing | Baseline | Limited offload |
+|---|---:|---:|
+| RSS after pass 3 | 333.7–388.4 MiB | 173.6–174.5 MiB |
+| Peak RSS | 544.9–583.2 MiB | 246.3–261.9 MiB |
+| Live requested Rust bytes after pass 3 | 2.00–2.37 MiB | 1.06–1.21 MiB |
+| Process threads after pass 3 | 83–104 | 25–34 |
+
+Spacing those same writes over three seconds per pass in a separate
+two-pair run gave 71.6–78.4 MiB versus 37.8–38.8 MiB after pass 3. Both
+builds kept up and counted the same XP callbacks. The absolute numbers
+depend on scheduling, concurrent load and allocator history. These are
+accelerated stress tests, not predictions of production RSS.
+
+For a lighter workload, send 12 transactions per socket every 6 ms using
+staggered offsets into the first 24,000 frames. One three-pass run (36 s
+of traffic) ended at 24.9 versus 22.0 MiB RSS, 21 versus 9 process threads
+and 199,098 XP callbacks in both builds. After 11 seconds idle RSS was
+20.8 versus 22.0 MiB.
+
+The largest difference came when a heavy catch-up was followed by
+**continued light traffic**. After three unpaced passes, send 12 frames
+per socket every 6 ms for 18 seconds, starting each socket 5,000 frames
+farther into the capture. In two opposite-order comparisons, baseline RSS
+was 372.6 and 408.3 MiB (89 and 101 threads); limited offload used 30.2 and
+44.5 MiB (nine threads both times). All runs counted 1,114,972 XP updates.
+The baseline kept scheduling small batches on the blocking pool throughout
+recovery. With limited offload those jobs stopped, allowing idle blocking
+threads to exit even while the sockets continued receiving updates.
+
+Full idleness can reverse the result. In a separate six-pass unpaced run,
+RSS fell from 468.2 to 199.3 MiB immediately after pass 6, but **rose**
+from 70.3 to 126.7 MiB when sampled after another 11 seconds with no
+traffic. At that point both processes had nine threads and under 1 MiB
+of live Rust allocations. The baseline released more resident memory when
+its blocking threads exited. This optimization does not guarantee lower
+idle RSS or bound the queues feeding a stalled application.
+
 ### Reproduction
 
 Use the [driver adapter](region_replay/build.py) with the `crafting-list`

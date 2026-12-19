@@ -731,6 +731,14 @@ pub trait Deserialize<'de>: Sized {
         deserializer.deserialize_vec()
     }
 
+    /// Append a packed, unprefixed BSATN row list when the schema guarantees
+    /// that every `width`-byte row is valid. On `false`, leave `out` untouched.
+    #[doc(hidden)]
+    #[inline]
+    fn __extend_bsatn_rows<T>(_width: usize, _bytes: &'de [u8], _out: &mut Vec<T>, _wrap: impl Fn(Self) -> T) -> bool {
+        false
+    }
+
     #[doc(hidden)]
     #[inline(always)]
     fn __deserialize_array<D: Deserializer<'de>, const N: usize>(deserializer: D) -> Result<[Self; N], D::Error> {

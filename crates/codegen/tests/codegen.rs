@@ -41,6 +41,27 @@ declare_tests! {
 }
 
 #[test]
+fn rust_event_dispatch_only_delivers_inserts_in_both_modes() {
+    use spacetimedb_lib::db::raw_def::v10::RawModuleDefV10Builder;
+    use spacetimedb_lib::{AlgebraicType, ProductType};
+
+    let mut builder = RawModuleDefV10Builder::new();
+    builder
+        .build_table_with_new_type("events", ProductType::from([("id", AlgebraicType::U64)]), true)
+        .with_event(true)
+        .finish();
+    let module = ModuleDef::try_from(builder.finish()).unwrap();
+    let code = generate(&module, &Rust, &CodegenOptions::default())
+        .into_iter()
+        .find(|f| f.filename == "mod.rs")
+        .unwrap()
+        .code;
+    assert!(code.contains("__AppliedTableDiff::events(update.into_event_diff())"));
+    assert!(code.contains("callbacks.invoke_table_row_callbacks(\"events\", &update.into_event_diff(), event)"));
+    assert!(!code.contains("cache.apply_diff_to_table"));
+}
+
+#[test]
 fn rust_dispatch_guards_untouched_tables_before_cache_or_callback_lookup() {
     let module = compiled_module();
     let code = generate(module, &Rust, &CodegenOptions::default())
@@ -52,7 +73,7 @@ fn rust_dispatch_guards_untouched_tables_before_cache_or_callback_lookup() {
         .split("fn apply_to_client_cache_with_row_deduplication")
         .nth(1)
         .unwrap()
-        .split("fn mark_initial")
+        .split("fn invoke_row_callbacks_without_cache")
         .next()
         .unwrap();
     assert!(code.contains("tables: Vec<__DbTableUpdate>"));
@@ -66,7 +87,18 @@ fn rust_dispatch_guards_untouched_tables_before_cache_or_callback_lookup() {
     );
     assert!(apply.contains("diff.tables.sort_unstable_by_key(__AppliedTableDiff::callback_order)"));
     assert!(code.contains("self.tables.binary_search_by_key(&update.order(), __DbTableUpdate::order)"));
-    let callbacks = code.split("fn invoke_row_callbacks").nth(1).unwrap();
+    let uncached = code
+        .split_once("fn invoke_row_callbacks_without_cache")
+        .unwrap()
+        .1
+        .split_once("fn mark_initial")
+        .unwrap()
+        .0;
+    assert!(uncached.contains("for table in &self.tables"));
+    assert!(uncached.contains("callbacks.invoke_table_update("));
+    assert!(!uncached.contains("diff.tables"));
+    assert!(!uncached.contains("callbacks.has_callbacks("));
+    let callbacks = code.split_once("fn invoke_row_callbacks(").unwrap().1;
     assert!(callbacks.contains("for table in &self.tables"));
     assert!(callbacks.contains("callbacks.invoke_table_row_callbacks"));
     assert!(
@@ -130,6 +162,9 @@ spacetimedb-sdk = {{ path = {:?}, default-features = false }}
         ),
     )
     .unwrap();
+    // Start the standalone fixture with the SDK workspace's resolved dependencies.
+    // Cargo prunes the unused packages when it adds the fixture itself.
+    std::fs::copy(sdk.join("../../Cargo.lock"), root.join("Cargo.lock")).unwrap();
     for features in ["--no-default-features", "--all-features"] {
         let result = std::process::Command::new(env!("CARGO"))
             .args(["test", "--lib", "--jobs", "4", features, "--manifest-path"])

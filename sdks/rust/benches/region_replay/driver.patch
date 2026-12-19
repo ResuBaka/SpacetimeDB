@@ -1,0 +1,66 @@
+--- a/main.rs
++++ b/main.rs
+@@ -84,15 +84,17 @@
+     db.db
+         .craft_event()
+         .on_insert(|_, r| callback::<CHECK, TIME, _>(1, "craft_event", r, None));
+-    macro_rules! initial { ($($name:ident),+) => {$({
+-        db.db.$name().on_initial_rows(|_, rows| {
++    let slice = env::args().nth(4).as_deref() == Some("slice");
++    macro_rules! handle { ($name:ident, $method:ident) => { db.db.$name().$method(|_, rows| {
+             CALLS.set(CALLS.get()+1);
+             if TIME { LAST.set(Some(Instant::now())); }
+             if CHECK {
+                 hash(&[4]); hash(stringify!($name).as_bytes()); hash(&(rows.len() as u64).to_le_bytes());
+                 for row in rows.iter() { hash(&bsatn::to_vec(row).unwrap()); }
+             } else { black_box(rows); }
+-        });
++        }) }; }
++    macro_rules! initial { ($($name:ident),+) => {$({
++        if slice { handle!($name, on_initial); } else { handle!($name, on_initial_rows); }
+     })+} }
+     initial!(
+         active_buff_state,
+@@ -151,3 +153,3 @@
+-fn apply<const CHECK: bool>(c: &Ctx, decoder: &mut ReplayDecoder, frame: &[u8]) {
++fn apply<const CHECK: bool>(c: &Ctx, decoder: &mut ReplayDecoder, frame: &bytes::Bytes) {
+     let msg = decoder.decode(black_box(frame)).unwrap();
+     if CHECK {
+@@ -174,3 +176,3 @@
+ fn main() {
+-    let bytes = fs::read(env::args_os().nth(1).unwrap()).unwrap();
++    let bytes = bytes::Bytes::from(fs::read(env::args_os().nth(1).unwrap()).unwrap());
+     let mut src = &bytes[..];
+@@ -181,8 +183,22 @@
+         let len = usize::try_from(u64::from_le_bytes(src[1..9].try_into().unwrap())).unwrap();
+         let tag = src[0];
+         let (wire, next) = src[9..].split_at(len);
+-        if select == "mixed" || (select == "gzip-tx" && tag == 4 && wire[0] == 2) {
++        if match select.as_str() {
++            "mixed" => true,
++            "snap" => tag == 1,
++            "tx" => tag == 4,
++            "raw-tx" => tag == 4 && wire[0] == 0,
++            "compressed-tx" => tag == 4 && wire[0] != 0,
++            "small-gzip-tx" | "large-gzip-tx" => {
++                // The verified fixture has exactly one gzip member per frame.
++                tag == 4 && wire[0] == 2 && {
++                    let size = u32::from_le_bytes(*wire.last_chunk().unwrap());
++                    (size < 8192) == (select == "small-gzip-tx")
++                }
++            }
++            _ => panic!("unknown group"),
++        } {
+-            frames.push(wire);
++            frames.push(bytes.slice_ref(wire));
+         }
+         src = next;
+     }
+@@ -213,6 +229,7 @@
+                 run(&c, &mut decoder);
+             }
+             let elapsed = cpu_ns() - t;
++            println!("cpu_ms={:.5}", elapsed as f64 / 4e6);
+             println!(
+                 "cpu_ms_per_1000={:.5}",
+                 elapsed as f64 / (4. * frames.len() as f64 * 1000.)

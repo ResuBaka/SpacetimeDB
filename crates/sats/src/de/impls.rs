@@ -1071,11 +1071,25 @@ impl_deserialize!(
 impl_deserialize!([] blake3::Hash, de => <[u8; blake3::OUT_LEN]>::deserialize(de).map(blake3::Hash::from_bytes));
 
 // TODO(perf): integrate Bytes with Deserializer to reduce copying
-impl_deserialize!(
-    [] bytes::Bytes,
-    de => <Vec<u8>>::deserialize(de).map(Into::into),
-    de => <&[u8]>::validate(de)
-);
+impl<'de> Deserialize<'de> for bytes::Bytes {
+    // BSATN provides the complete borrowed payload. Copy it into an exact
+    // allocation so Bytes can adopt it without checking for spare Vec capacity.
+    #[inline(always)]
+    fn deserialize_from_bsatn<R: crate::buffer::BufReader<'de>>(
+        mut de: crate::bsatn::Deserializer<'_, R>,
+    ) -> Result<Self, crate::bsatn::DecodeError> {
+        let payload = de.field::<&[u8]>()?;
+        Ok(Self::from(Box::<[u8]>::from(payload)))
+    }
+
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        <Vec<u8>>::deserialize(de).map(Into::into)
+    }
+
+    fn validate<D: Deserializer<'de>>(de: D) -> Result<(), D::Error> {
+        <&[u8]>::validate(de)
+    }
+}
 
 #[cfg(feature = "bytestring")]
 impl_deserialize!(
@@ -1093,6 +1107,28 @@ mod test {
         Deserialize, Serialize,
     };
     use core::fmt::Debug;
+
+    #[test]
+    fn bsatn_bytes_match_vec_errors_and_consumption() {
+        use bytes::Bytes;
+
+        fn check(input: &[u8]) {
+            let mut vec_input = input;
+            let mut bytes_input = input;
+            let expected = bsatn::from_reader::<Vec<u8>>(&mut vec_input).map(Bytes::from);
+            assert_eq!(bsatn::from_reader::<Bytes>(&mut bytes_input), expected);
+            assert_eq!(bytes_input, vec_input);
+        }
+
+        // Truncate the length and payload at every boundary, then leave a
+        // trailing byte for the next field on a successful read.
+        let wire = [3, 0, 0, 0, 0xff, 0, 1, 0xaa];
+        for end in 0..=wire.len() {
+            check(&wire[..end]);
+        }
+        check(&0u32.to_le_bytes());
+        check(&u32::MAX.to_le_bytes());
+    }
 
     #[test]
     fn roundtrip_tuples_in_different_data_formats() {

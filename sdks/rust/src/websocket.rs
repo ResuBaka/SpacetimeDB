@@ -627,8 +627,7 @@ impl WsConnection {
         let mut idle = true;
         let mut want_pong = false;
 
-        #[cfg(all(feature = "native-small-gzip", not(target_arch = "wasm32")))]
-        let mut small_gzip = crate::native_small_gzip::SmallGzip::default();
+        let mut decoder = crate::compression::ConnectionDecoder::default();
         let mut outgoing_messages = Some(outgoing_messages);
         loop {
             tokio::select! {
@@ -648,14 +647,10 @@ impl WsConnection {
                     },
 
                     Ok(Some(message)) if message.is_binary() => {
-                        let bytes = message.into_payload();
+                        let bytes: Bytes = message.into_payload().into();
                         idle = false;
                         record_metrics(bytes.len());
-                        #[cfg(all(feature = "native-small-gzip", not(target_arch = "wasm32")))]
-                        let parsed = small_gzip.try_decode(&bytes).unwrap_or_else(|| Self::parse_response(&bytes));
-                        #[cfg(not(all(feature = "native-small-gzip", not(target_arch = "wasm32"))))]
-                        let parsed = Self::parse_response(&bytes);
-                        match parsed {
+                        match decoder.decode(&bytes) {
                             Err(e) => maybe_log_error!(
                                 &extra_logging,
                                 "Error decoding WebSocketMessage::Binary payload",
@@ -786,6 +781,7 @@ impl WsConnection {
         wasm_bindgen_futures::spawn_local(async move {
             let mut incoming = ws_reader.fuse();
             let mut outgoing = outgoing_rx.fuse();
+            let mut decoder = crate::compression::ConnectionDecoder::default();
 
             loop {
                 futures::select! {
@@ -799,7 +795,7 @@ impl WsConnection {
                         Some(Ok(WebSocketMessage::Binary(bytes))) => {
                             record_metrics(bytes.len());
                             // parse + forward into `incoming_tx`
-                            match Self::parse_response(&bytes) {
+                            match decoder.decode(&bytes) {
                                 Ok(msg) => if let Err(_e) = incoming_tx.unbounded_send(msg) {
                                     gloo_console::warn!("Incoming receiver dropped.");
                                     break;

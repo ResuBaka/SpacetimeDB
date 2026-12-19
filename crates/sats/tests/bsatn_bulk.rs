@@ -234,6 +234,12 @@ fn primitive_spelling_is_not_a_wire_layout_guarantee() {
     let rows = bsatn::from_slice::<Vec<Named>>(&list).unwrap();
     assert!(rows.iter().all(|item| item == &row));
     assert_eq!(bsatn::to_vec(&rows).unwrap(), list);
+
+    // The payload even has the apparent numeric width, but `u32` here
+    // requires a string decoder. The bulk path must decline before appending.
+    let mut out = Vec::new();
+    assert!(!Named::__extend_bsatn_rows(13, &[0xff; 13], &mut out, |r| r));
+    assert!(out.is_empty());
 }
 
 #[test]

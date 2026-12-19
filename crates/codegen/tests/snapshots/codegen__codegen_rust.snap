@@ -1360,15 +1360,17 @@ pub struct DbUpdate {
 #[allow(non_camel_case_types)]
 enum __DbTableUpdate {
 logged_out_player(__sdk::TableUpdate<Player>),
-my_player(__sdk::TableUpdate<Player>),
 person(__sdk::TableUpdate<Person>),
 player(__sdk::TableUpdate<Player>),
 test_d(__sdk::TableUpdate<TestD>),
 test_f(__sdk::TableUpdate<TestFoobar>),
+my_player(__sdk::TableUpdate<Player>),
 __Unused,
 }
 impl __DbTableUpdate {
-fn order(&self) -> usize { match self {
+fn order(&self) -> usize {
+            if !__sdk::CLIENT_CACHE { return self.callback_order(); }
+            match self {
 Self::logged_out_player(_) => 0,
 Self::person(_) => 1,
 Self::player(_) => 2,
@@ -1386,24 +1388,28 @@ Self::test_d(_) => 4,
 Self::test_f(_) => 5,
 Self::__Unused => unreachable!(),
 } }
-fn append(&mut self, other: Self) { match (self, other) {
-(Self::logged_out_player(current), Self::logged_out_player(other)) => current.append(other),
-(Self::my_player(current), Self::my_player(other)) => current.append(other),
-(Self::person(current), Self::person(other)) => current.append(other),
-(Self::player(current), Self::player(other)) => current.append(other),
-(Self::test_d(current), Self::test_d(other)) => current.append(other),
-(Self::test_f(current), Self::test_f(other)) => current.append(other),
-_ => unreachable!("table update variant mismatch"),
+fn append(&mut self, other: Self) { match other {
+Self::logged_out_player(other) => { let Self::logged_out_player(current) = self else { unreachable!() }; current.append(other); },
+Self::my_player(other) => { let Self::my_player(current) = self else { unreachable!() }; current.append(other); },
+Self::person(other) => { let Self::person(current) = self else { unreachable!() }; current.append(other); },
+Self::player(other) => { let Self::player(current) = self else { unreachable!() }; current.append(other); },
+Self::test_d(other) => { let Self::test_d(current) = self else { unreachable!() }; current.append(other); },
+Self::test_f(other) => { let Self::test_f(current) = self else { unreachable!() }; current.append(other); },
+Self::__Unused => unreachable!(),
 } }
 }
 impl DbUpdate {
 fn with_table_capacity(hint: usize) -> Self { Self { tables: Vec::with_capacity(hint.min(6)) } }
 fn append(&mut self, update: __DbTableUpdate) {
-match self.tables.binary_search_by_key(&update.order(), __DbTableUpdate::order) {
-Ok(index) => self.tables[index].append(update),
-Err(index) => self.tables.insert(index, update),
-}
-}
+if self.tables.last().is_none_or(|last| last.order() < update.order()) {
+        self.tables.push(update);
+        return;
+    }
+    match self.tables.binary_search_by_key(&update.order(), __DbTableUpdate::order) {
+        Ok(index) => self.tables[index].append(update),
+        Err(index) => self.tables.insert(index, update),
+    }
+    }
 fn initial_table_slot(&mut self, empty: __DbTableUpdate) -> &mut __DbTableUpdate {
             let index = match self.tables.binary_search_by_key(&empty.order(), __DbTableUpdate::order) {
                 Ok(index) => index,
@@ -1418,23 +1424,27 @@ impl TryFrom<__ws::v2::TransactionUpdate> for DbUpdate {
     type Error = __sdk::Error;
     fn try_from(raw: __ws::v2::TransactionUpdate) -> Result<Self, Self::Error> {
         let mut db_update = DbUpdate::with_table_capacity(raw.query_sets.iter().map(|set| set.tables.len()).sum());
-        for table_update in __sdk::transaction_update_iter_table_updates(raw) {
-            match &table_update.table_name[..] {
+        for set in raw.query_sets {
+            for table_update in set.tables {
+                let name = &table_update.table_name[..];
+                let update = match (name.len(), name.as_bytes().first().copied()) {
 
-        "logged_out_player" => db_update.append(__DbTableUpdate::logged_out_player(logged_out_player_table::parse_table_update(table_update)?)),
-    "my_player" => db_update.append(__DbTableUpdate::my_player(my_player_table::parse_table_update(table_update)?)),
-    "person" => db_update.append(__DbTableUpdate::person(person_table::parse_table_update(table_update)?)),
-    "player" => db_update.append(__DbTableUpdate::player(player_table::parse_table_update(table_update)?)),
-    "test_d" => db_update.append(__DbTableUpdate::test_d(test_d_table::parse_table_update(table_update)?)),
-    "test_f" => db_update.append(__DbTableUpdate::test_f(test_f_table::parse_table_update(table_update)?)),
+        (17, Some(108)) if name == "logged_out_player" => __DbTableUpdate::logged_out_player(logged_out_player_table::parse_table_update(table_update)?),
+    (9, Some(109)) if name == "my_player" => __DbTableUpdate::my_player(my_player_table::parse_table_update(table_update)?),
+    (6, Some(112)) if name == "person" => __DbTableUpdate::person(person_table::parse_table_update(table_update)?),
+    (6, Some(112)) if name == "player" => __DbTableUpdate::player(player_table::parse_table_update(table_update)?),
+    (6, Some(116)) if name == "test_d" => __DbTableUpdate::test_d(test_d_table::parse_table_update(table_update)?),
+    (6, Some(116)) if name == "test_f" => __DbTableUpdate::test_f(test_f_table::parse_table_update(table_update)?),
 
-                unknown => {
+                _ => {
                     return Err(__sdk::InternalError::unknown_name(
                         "table",
-                        unknown,
+                        name,
                         "DatabaseUpdate",
                     ).into());
                 }
+                };
+                db_update.append(update);
             }
         }
         Ok(db_update)
@@ -1476,6 +1486,17 @@ __DbTableUpdate::my_player(update) => { if update.has_changes() {
         diff.tables.sort_unstable_by_key(__AppliedTableDiff::callback_order);
 diff
 }
+fn invoke_row_callbacks_without_cache(&self, event: &EventContext, callbacks: &mut __sdk::DbCallbacks<RemoteModule>, _deduplicate_rows: bool) {
+                for table in &self.tables { match table {
+        __DbTableUpdate::logged_out_player(update) => callbacks.invoke_table_update("logged_out_player", update, event, |diff| diff.with_updates_by_pk(|row| &row.identity)),
+        __DbTableUpdate::person(update) => callbacks.invoke_table_update("person", update, event, |diff| diff.with_updates_by_pk(|row| &row.id)),
+        __DbTableUpdate::player(update) => callbacks.invoke_table_update("player", update, event, |diff| diff.with_updates_by_pk(|row| &row.identity)),
+        __DbTableUpdate::test_d(update) => callbacks.invoke_table_update("test_d", update, event, |diff| diff),
+        __DbTableUpdate::test_f(update) => callbacks.invoke_table_update("test_f", update, event, |diff| diff),
+        __DbTableUpdate::my_player(update) => callbacks.invoke_table_update("my_player", update, event, |diff| diff),
+        __DbTableUpdate::__Unused => unreachable!(),
+        } }
+}
 fn mark_initial(&mut self) {
                 for table in &mut self.tables { match table {
         __DbTableUpdate::logged_out_player(update) => update.mark_initial(),
@@ -1488,7 +1509,7 @@ fn mark_initial(&mut self) {
         } }
 }
 fn invoke_owned_initial_callbacks(&mut self, event: &EventContext, callbacks: &mut __sdk::DbCallbacks<RemoteModule>) {
-                self.tables.sort_unstable_by_key(__DbTableUpdate::callback_order);
+                if __sdk::CLIENT_CACHE { self.tables.sort_unstable_by_key(__DbTableUpdate::callback_order); }
         for table in &mut self.tables { match table {
         __DbTableUpdate::logged_out_player(update) => callbacks.invoke_owned_initial_callbacks("logged_out_player", update, event),
         __DbTableUpdate::my_player(update) => callbacks.invoke_owned_initial_callbacks("my_player", update, event),
@@ -1498,7 +1519,7 @@ fn invoke_owned_initial_callbacks(&mut self, event: &EventContext, callbacks: &m
         __DbTableUpdate::test_f(update) => callbacks.invoke_owned_initial_callbacks("test_f", update, event),
         __DbTableUpdate::__Unused => unreachable!(),
         } }
-        self.tables.sort_unstable_by_key(__DbTableUpdate::order);
+        if __sdk::CLIENT_CACHE { self.tables.sort_unstable_by_key(__DbTableUpdate::order); }
 }
 fn parse_initial_rows(raw: __ws::v2::QueryRows) -> __sdk::Result<Self> {
                 let mut db_update = DbUpdate::with_table_capacity(raw.tables.len());

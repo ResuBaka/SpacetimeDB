@@ -63,8 +63,8 @@ mod sparse_dispatch_tests {
         assert!(update.tables.windows(2).all(|pair| pair[0].order() < pair[1].order()));
         match &update.tables[1] {
             __DbTableUpdate::person(person) => {
-                assert_eq!(person.inserts.iter().map(|r| r.row.id).collect::<Vec<_>>(), [2, 2, 1]);
-                assert!(person.deletes.is_empty());
+                assert_eq!(person.inserts().iter().map(|r| r.row.id).collect::<Vec<_>>(), [2, 2, 1]);
+                assert!(person.deletes().is_empty());
             }
             _ => panic!("expected person table after logged_out_player"),
         }
@@ -72,7 +72,7 @@ mod sparse_dispatch_tests {
         match &update.tables[0] {
             __DbTableUpdate::logged_out_player(empty) => {
                 assert!(empty.has_changes(), "present empty initial table must survive");
-                assert!(empty.inserts.is_empty());
+                assert!(empty.inserts().is_empty());
             }
             _ => panic!("missing empty initial table"),
         }
@@ -96,8 +96,8 @@ mod sparse_dispatch_tests {
         assert_eq!(update.tables.len(), 1);
         match &update.tables[0] {
             __DbTableUpdate::person(person) => {
-                assert!(person.inserts.is_empty());
-                assert_eq!(person.deletes.iter().map(|r| r.row.id).collect::<Vec<_>>(), [3, 4]);
+                assert!(person.inserts().is_empty());
+                assert_eq!(person.deletes().iter().map(|r| r.row.id).collect::<Vec<_>>(), [3, 4]);
             }
             _ => panic!("expected person table"),
         }
@@ -118,11 +118,11 @@ mod sparse_dispatch_tests {
     #[test]
     fn first_chunk_moves_its_row_allocation_without_a_copy() {
         let parsed = __sdk::parse_row_list_as_inserts::<Person>(rows(7)).unwrap();
-        let allocation = parsed.inserts.as_ptr();
+        let allocation = parsed.inserts().as_ptr();
         let mut update = DbUpdate::default();
         update.append(__DbTableUpdate::person(parsed));
         match &update.tables[0] {
-            __DbTableUpdate::person(person) => assert_eq!(person.inserts.as_ptr(), allocation),
+            __DbTableUpdate::person(person) => assert_eq!(person.inserts().as_ptr(), allocation),
             _ => panic!("expected person"),
         }
     }
@@ -139,9 +139,11 @@ mod sparse_dispatch_tests {
         })
         .unwrap();
         assert!(matches!(update.tables[0], __DbTableUpdate::logged_out_player(_)));
-        assert!(matches!(update.tables[1], __DbTableUpdate::person(_)));
-        assert!(matches!(update.tables[2], __DbTableUpdate::my_player(_)));
-        update.tables.sort_unstable_by_key(__DbTableUpdate::callback_order);
+        if cfg!(feature = "client-cache") {
+            assert!(matches!(update.tables[1], __DbTableUpdate::person(_)));
+            assert!(matches!(update.tables[2], __DbTableUpdate::my_player(_)));
+            update.tables.sort_unstable_by_key(__DbTableUpdate::callback_order);
+        }
         assert!(matches!(update.tables[1], __DbTableUpdate::my_player(_)));
         assert!(matches!(update.tables[2], __DbTableUpdate::person(_)));
 
@@ -156,6 +158,43 @@ mod sparse_dispatch_tests {
         assert!(matches!(applied.tables[0], __AppliedTableDiff::logged_out_player(_)));
         assert!(matches!(applied.tables[1], __AppliedTableDiff::my_player(_)));
         assert!(matches!(applied.tables[2], __AppliedTableDiff::person(_)));
+    }
+
+    #[test]
+    fn transaction_requires_an_exact_wire_name_and_valid_rows() {
+        let parse = |name: &'static str, inserts| {
+            DbUpdate::try_from(__ws::v2::TransactionUpdate {
+                query_sets: vec![__ws::v2::QuerySetUpdate {
+                    query_set_id: __ws::common::QuerySetId::new(1),
+                    tables: vec![__ws::v2::TableUpdate {
+                        table_name: name.into(),
+                        rows: vec![__ws::v2::TableUpdateRows::PersistentTable(
+                            __ws::v2::PersistentTableRows {
+                                inserts,
+                                deletes: Default::default(),
+                            },
+                        )]
+                        .into(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            })
+        };
+        // Both valid names share the same length and leading byte.
+        assert!(matches!(
+            parse("person", rows(1)).unwrap().tables[0],
+            __DbTableUpdate::person(_)
+        ));
+        assert!(matches!(
+            parse("player", Default::default()).unwrap().tables[0],
+            __DbTableUpdate::player(_)
+        ));
+        for name in ["", "per", "person2", "Person", "persox"] {
+            assert!(parse(name, rows(1)).is_err(), "unexpectedly accepted {name:?}");
+        }
+        let malformed = __ws::common::BsatnRowList::new(__ws::common::RowSizeHint::FixedSize(1), vec![0].into());
+        assert!(parse("person", malformed).is_err());
     }
 
     #[test]
@@ -174,7 +213,18 @@ mod sparse_dispatch_tests {
             query_sets: vec![
                 __ws::v2::QuerySetUpdate {
                     query_set_id: __ws::common::QuerySetId::new(1),
-                    tables: vec![table_update(1)].into(),
+                    tables: vec![
+                        table_update(1),
+                        __ws::v2::TableUpdate {
+                            table_name: "my_player".into(),
+                            rows: Default::default(),
+                        },
+                        __ws::v2::TableUpdate {
+                            table_name: "logged_out_player".into(),
+                            rows: Default::default(),
+                        },
+                    ]
+                    .into(),
                 },
                 __ws::v2::QuerySetUpdate {
                     query_set_id: __ws::common::QuerySetId::new(2),
@@ -184,11 +234,13 @@ mod sparse_dispatch_tests {
             .into(),
         })
         .unwrap();
-        assert_eq!(update.tables.len(), 1);
-        match &update.tables[0] {
+        assert_eq!(update.tables.len(), 3);
+        assert!(update.tables.windows(2).all(|pair| pair[0].order() < pair[1].order()));
+        let person_index = if cfg!(feature = "client-cache") { 1 } else { 2 };
+        match &update.tables[person_index] {
             __DbTableUpdate::person(person) => {
-                assert_eq!(person.inserts.iter().map(|r| r.row.id).collect::<Vec<_>>(), [1, 2]);
-                assert_eq!(person.deletes.iter().map(|r| r.row.id).collect::<Vec<_>>(), [11, 12]);
+                assert_eq!(person.inserts().iter().map(|r| r.row.id).collect::<Vec<_>>(), [1, 2]);
+                assert_eq!(person.deletes().iter().map(|r| r.row.id).collect::<Vec<_>>(), [11, 12]);
             }
             _ => panic!("expected person"),
         }

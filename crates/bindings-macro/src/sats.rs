@@ -474,6 +474,31 @@ pub(crate) fn derive_deserialize(ty: &SatsType<'_>) -> TokenStream {
 
     match &ty.data {
         SatsTypeData::Product(fields) => {
+            let fixed_rows = scalar_row(ty, fields).map(|(width, check)| {
+                quote! {
+                    #[inline]
+                    fn __extend_bsatn_rows<__T>(
+                        __width: ::core::primitive::usize,
+                        __bytes: &'de [::core::primitive::u8],
+                        __out: &mut ::std::vec::Vec<__T>,
+                        __wrap: impl ::core::ops::Fn(Self) -> __T,
+                    ) -> ::core::primitive::bool {
+                        if __width != #width || !(#check) {
+                            return false;
+                        }
+                        let (__chunks, __tail) = __bytes.as_chunks::<#width>();
+                        if !__tail.is_empty() {
+                            return false;
+                        }
+                        // All fields are numeric primitives. Decode by wire order
+                        // even if the Rust layout has padding or reordered fields.
+                        __out.extend(__chunks.iter().map(|__row| {
+                            __wrap(#spacetimedb_lib::bsatn::from_slice(__row).expect("complete scalar row"))
+                        }));
+                        true
+                    }
+                }
+            });
             let fast_body = if let Some(types) = extract_repr_c_primitive(ty) {
                 let width = quote! { #(core::mem::size_of::<#types>())+* };
                 let names = fields.iter().map(|f| f.ident.unwrap());
@@ -556,6 +581,7 @@ pub(crate) fn derive_deserialize(ty: &SatsType<'_>) -> TokenStream {
                 const _: () = {
                     impl #de_impl_generics #spacetimedb_lib::de::Deserialize<'de> for #name #ty_generics #de_where_clause {
                         #fast_body
+                        #fixed_rows
 
                         fn deserialize<D: #spacetimedb_lib::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                             deserializer.deserialize_product(__ProductVisitor {

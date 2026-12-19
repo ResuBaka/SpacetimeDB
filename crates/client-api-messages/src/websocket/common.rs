@@ -171,6 +171,16 @@ impl ByteListLen for BsatnRowList {
 }
 
 impl BsatnRowList {
+    /// The advertised stride and packed bytes, for schema-aware bulk decoding.
+    /// The caller must verify the stride and payload length against the row type.
+    #[inline]
+    pub fn fixed_size_rows(&self) -> Option<(RowSize, &[u8])> {
+        match self.size_hint {
+            RowSizeHint::FixedSize(width) => Some((width, &self.rows_data)),
+            RowSizeHint::RowOffsets(_) => None,
+        }
+    }
+
     /// Borrow the complete payload when it encodes exactly one row starting
     /// at offset zero. Noncanonical layouts fall back to normal iteration.
     #[inline]

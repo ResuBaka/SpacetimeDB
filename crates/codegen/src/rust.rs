@@ -1468,26 +1468,52 @@ fn print_db_update_defn(module: &ModuleDef, visibility: CodegenVisibility, out: 
         out,
         "#[derive(Debug)]\n#[allow(non_camel_case_types)]\nenum __DbTableUpdate {{"
     );
-    for (_, accessor_name, product_type_ref) in iter_table_names_and_types(module, visibility) {
-        writeln!(
-            out,
-            "{}(__sdk::TableUpdate<{}>),",
-            table_method_name(accessor_name),
-            type_ref_name(module, product_type_ref)
-        );
+    // Both dispatch paths must use the same wire names, event semantics and
+    // primary key accessors. Cache application visits tables before views.
+    enum UpdateKind {
+        Event,
+        PrimaryKey(String),
+        Unkeyed,
+    }
+    let keyed = |col: &Identifier| UpdateKind::PrimaryKey(col.deref().to_case(Case::Snake));
+    let tables = iter_tables(module, visibility).map(|table| {
+        let kind = if table.is_event {
+            UpdateKind::Event
+        } else if let Some(col) = table.primary_key {
+            keyed(&table.get_column(col).unwrap().accessor_name)
+        } else {
+            UpdateKind::Unkeyed
+        };
+        (
+            table.name.deref(),
+            table_method_name(&table.accessor_name),
+            table.product_type_ref,
+            kind,
+        )
+    });
+    let views = iter_views(module).map(|view| {
+        let kind = view.primary_key.map_or(UpdateKind::Unkeyed, |col| {
+            keyed(&view.return_columns[col.idx()].accessor_name)
+        });
+        (
+            view.name.deref(),
+            table_method_name(&view.accessor_name),
+            view.product_type_ref,
+            kind,
+        )
+    });
+    let apply_order: Vec<_> = tables.chain(views).collect();
+    for (_, field, ty, _) in &apply_order {
+        writeln!(out, "{field}(__sdk::TableUpdate<{}>),", type_ref_name(module, *ty));
     }
     writeln!(
         out,
-        "__Unused,\n}}\nimpl __DbTableUpdate {{\nfn order(&self) -> usize {{ match self {{"
+        "__Unused,\n}}\nimpl __DbTableUpdate {{\nfn order(&self) -> usize {{
+            if !__sdk::CLIENT_CACHE {{ return self.callback_order(); }}
+            match self {{"
     );
-    // Match the old cache-application order (tables, then views), independently
-    // of callback order (all accessor names sorted together).
-    for (index, accessor) in iter_tables(module, visibility)
-        .map(|t| &t.accessor_name)
-        .chain(iter_views(module).map(|v| &v.accessor_name))
-        .enumerate()
-    {
-        writeln!(out, "Self::{}(_) => {index},", table_method_name(accessor));
+    for (index, (_, field, _, _)) in apply_order.iter().enumerate() {
+        writeln!(out, "Self::{field}(_) => {index},");
     }
     writeln!(
         out,
@@ -1498,25 +1524,35 @@ fn print_db_update_defn(module: &ModuleDef, visibility: CodegenVisibility, out: 
     }
     writeln!(
         out,
-        "Self::__Unused => unreachable!(),\n}} }}\nfn append(&mut self, other: Self) {{ match (self, other) {{"
+        "Self::__Unused => unreachable!(),\n}} }}\nfn append(&mut self, other: Self) {{ match other {{"
     );
+    // Matching (self, other) can generate quadratic code for large schemas.
+    // Dispatch once and check the destination in that arm.
     for (_, accessor_name, _) in iter_table_names_and_types(module, visibility) {
         let field = table_method_name(accessor_name);
         writeln!(
             out,
-            "(Self::{field}(current), Self::{field}(other)) => current.append(other),"
+            "Self::{field}(other) => {{ let Self::{field}(current) = self else {{ unreachable!() }}; current.append(other); }},"
         );
     }
+    writeln!(out, "Self::__Unused => unreachable!(),\n}} }}\n}}\nimpl DbUpdate {{");
+    let table_count = apply_order.len();
+    writeln!(out, "fn with_table_capacity(hint: usize) -> Self {{ Self {{ tables: Vec::with_capacity(hint.min({table_count})) }} }}\nfn append(&mut self, update: __DbTableUpdate) {{");
     writeln!(
         out,
-        "_ => unreachable!(\"table update variant mismatch\"),\n}} }}\n}}\nimpl DbUpdate {{"
+        "if self.tables.last().is_none_or(|last| last.order() < update.order()) {{
+        self.tables.push(update);
+        return;
+    }}
+    match self.tables.binary_search_by_key(&update.order(), __DbTableUpdate::order) {{
+        Ok(index) => self.tables[index].append(update),
+        Err(index) => self.tables.insert(index, update),
+    }}
+    }}"
     );
-    let table_count = iter_table_names_and_types(module, visibility).count();
-    writeln!(out, "fn with_table_capacity(hint: usize) -> Self {{ Self {{ tables: Vec::with_capacity(hint.min({table_count})) }} }}\nfn append(&mut self, update: __DbTableUpdate) {{");
-    writeln!(out, "match self.tables.binary_search_by_key(&update.order(), __DbTableUpdate::order) {{\nOk(index) => self.tables[index].append(update),\nErr(index) => self.tables.insert(index, update),\n}}\n}}");
 
     // Initial query results can name the same table more than once. Keep a
-    // single destination in the usual apply order while decoding in wire order.
+    // single destination per table while decoding in wire order.
     writeln!(
         out,
         "fn initial_table_slot(&mut self, empty: __DbTableUpdate) -> &mut __DbTableUpdate {{
@@ -1531,20 +1567,26 @@ fn print_db_update_defn(module: &ModuleDef, visibility: CodegenVisibility, out: 
 
     out.newline();
 
+    // Group names by byte length and first byte to narrow the comparisons
+    // for large schemas. The guard still checks the entire wire name.
     out.delimited_block(
         "
 impl TryFrom<__ws::v2::TransactionUpdate> for DbUpdate {
     type Error = __sdk::Error;
     fn try_from(raw: __ws::v2::TransactionUpdate) -> Result<Self, Self::Error> {
         let mut db_update = DbUpdate::with_table_capacity(raw.query_sets.iter().map(|set| set.tables.len()).sum());
-        for table_update in __sdk::transaction_update_iter_table_updates(raw) {
-            match &table_update.table_name[..] {
+        for set in raw.query_sets {
+            for table_update in set.tables {
+                let name = &table_update.table_name[..];
+                let update = match (name.len(), name.as_bytes().first().copied()) {
 ",
         |out| {
             for (name, accessor_name, _) in iter_table_names_and_types(module, visibility) {
                 writeln!(
                     out,
-                    "{:?} => db_update.append(__DbTableUpdate::{}({}::parse_table_update(table_update)?)),",
+                    "({}, Some({})) if name == {:?} => __DbTableUpdate::{}({}::parse_table_update(table_update)?),",
+                    name.len(),
+                    name.as_bytes()[0],
                     name.deref(),
                     table_method_name(accessor_name),
                     table_module_name(accessor_name),
@@ -1552,13 +1594,15 @@ impl TryFrom<__ws::v2::TransactionUpdate> for DbUpdate {
             }
         },
         "
-                unknown => {
+                _ => {
                     return Err(__sdk::InternalError::unknown_name(
                         \"table\",
-                        unknown,
+                        name,
                         \"DatabaseUpdate\",
                     ).into());
                 }
+                };
+                db_update.append(update);
             }
         }
         Ok(db_update)
@@ -1589,58 +1633,43 @@ impl __sdk::InModule for DbUpdate {{
                 |out| {
                     writeln!(out, "let mut diff = AppliedDiff {{ tables: Vec::with_capacity(self.tables.len()) }};");
                     writeln!(out, "for update in &self.tables {{ match update {{");
-                    for table in iter_tables(module, visibility) {
-                        let field_name = table_method_name(&table.accessor_name);
-                        out.delimited_block(&format!("__DbTableUpdate::{field_name}(update) => {{ if update.has_changes() {{"), |out| {
-                        if table.is_event {
-                            // Event tables bypass the client cache entirely.
-                            // We construct an applied diff directly from the inserts,
-                            // which will fire on_insert callbacks without storing rows.
-                            writeln!(
-                                out,
-                                "diff.tables.push(__AppliedTableDiff::{field_name}(update.into_event_diff()));",
-                            );
-                        } else if let Some(col) = table.primary_key {
-                            let row_type = type_ref_name(module, table.product_type_ref);
-                            let pk_field = table.get_column(col).unwrap().accessor_name.deref().to_case(Case::Snake);
-                            writeln!(
-                                out,
-                                "diff.tables.push(__AppliedTableDiff::{field_name}(cache.apply_diff_to_table_with_pk_and_deduplication::<{row_type}, _>({:?}, update, |row| &row.{pk_field}, deduplicate_rows).with_updates_by_pk(|row| &row.{pk_field})));",
-                                table.name.deref(),
-                            );
-                        } else {
-                            writeln!(
-                                out,
-                                "diff.tables.push(__AppliedTableDiff::{field_name}(cache.apply_diff_to_table_with_deduplication::<{}>({:?}, update, deduplicate_rows)));",
-                                type_ref_name(module, table.product_type_ref),
-                                table.name.deref(),
-                            );
-                        }
-                        }, "} }\n");
-                    }
-                    for view in iter_views(module) {
-                        let field_name = table_method_name(&view.accessor_name);
-                        let row_type = type_ref_name(module, view.product_type_ref);
-                        out.delimited_block(&format!("__DbTableUpdate::{field_name}(update) => {{ if update.has_changes() {{"), |out| {
-                        if let Some(col) = view.primary_key {
-                            let pk_field = view.return_columns[col.idx()].accessor_name.deref().to_case(Case::Snake);
-                            writeln!(
-                                out,
-                                "diff.tables.push(__AppliedTableDiff::{field_name}(cache.apply_diff_to_table_with_pk_and_deduplication::<{row_type}, _>({:?}, update, |row| &row.{pk_field}, deduplicate_rows).with_updates_by_pk(|row| &row.{pk_field})));",
-                                view.name.deref(),
-                            );
-                        } else {
-                            writeln!(
-                                out,
-                                "diff.tables.push(__AppliedTableDiff::{field_name}(cache.apply_diff_to_table_with_deduplication::<{row_type}>({:?}, update, deduplicate_rows)));",
-                                view.name.deref(),
-                            );
-                        }
-                        }, "} }\n");
+                    for (name, field, ty, kind) in &apply_order {
+                        let row_type = type_ref_name(module, *ty);
+                        let diff = match kind {
+                            UpdateKind::Event => "update.into_event_diff()".to_owned(),
+                            UpdateKind::PrimaryKey(pk) => format!(
+                                "cache.apply_diff_to_table_with_pk_and_deduplication::<{row_type}, _>({name:?}, update, |row| &row.{pk}, deduplicate_rows).with_updates_by_pk(|row| &row.{pk})"
+                            ),
+                            UpdateKind::Unkeyed => format!(
+                                "cache.apply_diff_to_table_with_deduplication::<{row_type}>({name:?}, update, deduplicate_rows)"
+                            ),
+                        };
+                        out.delimited_block(
+                            &format!("__DbTableUpdate::{field}(update) => {{ if update.has_changes() {{"),
+                            |out| writeln!(out, "diff.tables.push(__AppliedTableDiff::{field}({diff}));"),
+                            "} }\n",
+                        );
                     }
                     writeln!(out, "__DbTableUpdate::__Unused => unreachable!(),\n}} }}\ndiff.tables.sort_unstable_by_key(__AppliedTableDiff::callback_order);");
                 },
                 "diff\n}\n",
+            );
+            out.delimited_block(
+                "fn invoke_row_callbacks_without_cache(&self, event: &EventContext, callbacks: &mut __sdk::DbCallbacks<RemoteModule>, _deduplicate_rows: bool) {",
+                |out| {
+                    // Without a cache the sparse vector is already in callback order.
+                    writeln!(out, "for table in &self.tables {{ match table {{");
+                    for (name, field, _, kind) in &apply_order {
+                        let invoke = match kind {
+                            UpdateKind::Event => format!("invoke_table_row_callbacks({name:?}, &update.into_event_diff(), event)"),
+                            UpdateKind::PrimaryKey(pk) => format!("invoke_table_update({name:?}, update, event, |diff| diff.with_updates_by_pk(|row| &row.{pk}))"),
+                            UpdateKind::Unkeyed => format!("invoke_table_update({name:?}, update, event, |diff| diff)"),
+                        };
+                        writeln!(out, "__DbTableUpdate::{field}(update) => callbacks.{invoke},");
+                    }
+                    writeln!(out, "__DbTableUpdate::__Unused => unreachable!(),\n}} }}");
+                },
+                "}\n",
             );
             out.delimited_block(
                 "fn mark_initial(&mut self) {",
@@ -1656,11 +1685,11 @@ impl __sdk::InModule for DbUpdate {{
             out.delimited_block(
                 "fn invoke_owned_initial_callbacks(&mut self, event: &EventContext, callbacks: &mut __sdk::DbCallbacks<RemoteModule>) {",
                 |out| {
-                    writeln!(out, "self.tables.sort_unstable_by_key(__DbTableUpdate::callback_order);\nfor table in &mut self.tables {{ match table {{");
+                    writeln!(out, "if __sdk::CLIENT_CACHE {{ self.tables.sort_unstable_by_key(__DbTableUpdate::callback_order); }}\nfor table in &mut self.tables {{ match table {{");
                     for (name, accessor_name, _) in iter_table_names_and_types(module, visibility) {
                         writeln!(out, "__DbTableUpdate::{}(update) => callbacks.invoke_owned_initial_callbacks({:?}, update, event),", table_method_name(accessor_name), name.deref());
                     }
-                    writeln!(out, "__DbTableUpdate::__Unused => unreachable!(),\n}} }}\nself.tables.sort_unstable_by_key(__DbTableUpdate::order);");
+                    writeln!(out, "__DbTableUpdate::__Unused => unreachable!(),\n}} }}\nif __sdk::CLIENT_CACHE {{ self.tables.sort_unstable_by_key(__DbTableUpdate::order); }}");
                 },
                 "}\n",
             );

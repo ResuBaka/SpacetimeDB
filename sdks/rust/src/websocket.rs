@@ -59,6 +59,7 @@ fn wss_connector() -> Result<Connector, WebSocketError> {
 
 #[cfg(not(feature = "streaming-decompression"))]
 use crate::compression::decompress_server_message;
+use crate::compression::Incoming;
 #[cfg(not(feature = "browser"))]
 use crate::db_connection::debug_log;
 use crate::metrics::CLIENT_METRICS;
@@ -157,6 +158,13 @@ async fn plaintext_transport_runs_the_sdk_message_loop() {
             // Cross batch boundaries with malformed frames, a large frame and
             // a short gzip frame that expands beyond the worker's output limit.
             for i in 0..500 {
+                if i % 5 == 0 {
+                    // A transaction handled directly by the typed parser must
+                    // remain between the same two ordinary envelopes.
+                    sock.feed(Message::binary(vec![ws::common::SERVER_MSG_COMPRESSION_TAG_NONE, 4, 0, 0, 0, 0]))
+                        .await
+                        .unwrap();
+                }
                 if i == 195 {
                     sock.feed(Message::binary(vec![255])).await.unwrap();
                     sock.feed(Message::binary(vec![ws::common::SERVER_MSG_COMPRESSION_TAG_NONE]))
@@ -219,7 +227,9 @@ async fn plaintext_transport_runs_the_sdk_message_loop() {
         )
         .await
         .unwrap();
-        let (task, mut incoming, outgoing) = connection.spawn_message_loop(&runtime::Handle::current(), None, None);
+        let (task, mut incoming, outgoing) = connection.spawn_message_loop(&runtime::Handle::current(), None, None, |plain| {
+            (plain == [4, 0, 0, 0, 0]).then_some(())
+        });
         outgoing
             .unbounded_send(ClientMessage::Unsubscribe(Unsubscribe {
                 request_id: 42,
@@ -229,12 +239,15 @@ async fn plaintext_transport_runs_the_sdk_message_loop() {
             .unwrap();
         assert!(matches!(
             incoming.next().await,
-            Some(ServerMessage::InitialConnection(initial)) if &*initial.token == "test"
+            Some(Incoming::Message(ServerMessage::InitialConnection(initial))) if &*initial.token == "test"
         ));
         for i in 0..500 {
+            if i % 5 == 0 {
+                assert!(matches!(incoming.next().await, Some(Incoming::Transaction(()))));
+            }
             assert!(matches!(
                 incoming.next().await,
-                Some(ServerMessage::InitialConnection(initial)) if initial.token.starts_with(&format!("{i}:"))
+                Some(Incoming::Message(ServerMessage::InitialConnection(initial))) if initial.token.starts_with(&format!("{i}:"))
             ));
         }
         server.await.unwrap();
@@ -622,12 +635,13 @@ impl WsConnection {
     }
 
     #[cfg(not(feature = "browser"))]
-    async fn message_loop(
+    async fn message_loop<T: Send + 'static>(
         mut self,
-        incoming_messages: mpsc::UnboundedSender<ws::v2::ServerMessage>,
+        incoming_messages: mpsc::UnboundedSender<Incoming<T>>,
         outgoing_messages: mpsc::UnboundedReceiver<ws::v2::ClientMessage>,
         extra_logging: Option<Arc<Mutex<File>>>,
         mut capture: Option<crate::payload_capture::PayloadCapture>,
+        parse: fn(&[u8]) -> Option<T>,
     ) {
         let websocket_received = CLIENT_METRICS.websocket_received.with_label_values(&self.db_name);
         let websocket_received_msg_size = CLIENT_METRICS
@@ -673,7 +687,7 @@ impl WsConnection {
         let mut decoder = crate::compression::ConnectionDecoder::default();
         let mut outgoing_messages = Some(outgoing_messages);
         #[cfg(feature = "parallel-frame-decoding")]
-        let mut burst = burst::Burst::default();
+        let mut burst = burst::Burst::new(parse);
         loop {
             // Never put batch delivery inside select: a concurrent send or
             // heartbeat must not cancel delivery halfway through a batch.
@@ -717,7 +731,12 @@ impl WsConnection {
                         } else {
                             bytes
                         };
-                        match decoder.decode(&bytes) {
+                        let decoded = if capture.is_some() || extra_logging.is_some() {
+                            decoder.decode(&bytes).map(Incoming::Message)
+                        } else {
+                            decoder.decode_with(&bytes, parse)
+                        };
+                        match decoded {
                             Err(e) => maybe_log_error!(
                                 &extra_logging,
                                 "Error decoding WebSocketMessage::Binary payload",
@@ -810,27 +829,29 @@ impl WsConnection {
     }
 
     #[cfg(not(feature = "browser"))]
-    pub(crate) fn spawn_message_loop(
+    pub(crate) fn spawn_message_loop<T: Send + 'static>(
         self,
         runtime: &runtime::Handle,
         extra_logging: Option<Arc<Mutex<File>>>,
         capture: Option<crate::payload_capture::PayloadCapture>,
+        parse: fn(&[u8]) -> Option<T>,
     ) -> (
         JoinHandle<()>,
-        mpsc::UnboundedReceiver<ws::v2::ServerMessage>,
+        mpsc::UnboundedReceiver<Incoming<T>>,
         mpsc::UnboundedSender<ws::v2::ClientMessage>,
     ) {
         let (outgoing_send, outgoing_recv) = mpsc::unbounded();
         let (incoming_send, incoming_recv) = mpsc::unbounded();
-        let handle = runtime.spawn(self.message_loop(incoming_send, outgoing_recv, extra_logging, capture));
+        let handle = runtime.spawn(self.message_loop(incoming_send, outgoing_recv, extra_logging, capture, parse));
         (handle, incoming_recv, outgoing_send)
     }
 
     #[cfg(feature = "browser")]
-    pub(crate) fn spawn_message_loop(
+    pub(crate) fn spawn_message_loop<T: 'static>(
         self,
+        parse: fn(&[u8]) -> Option<T>,
     ) -> (
-        mpsc::UnboundedReceiver<ws::v2::ServerMessage>,
+        mpsc::UnboundedReceiver<Incoming<T>>,
         mpsc::UnboundedSender<ws::v2::ClientMessage>,
     ) {
         let websocket_received = CLIENT_METRICS.websocket_received.with_label_values(&self.db_name);
@@ -843,7 +864,7 @@ impl WsConnection {
         };
 
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded::<ws::v2::ClientMessage>();
-        let (incoming_tx, incoming_rx) = mpsc::unbounded::<ws::v2::ServerMessage>();
+        let (incoming_tx, incoming_rx) = mpsc::unbounded();
 
         let (mut ws_writer, ws_reader) = self.sock.split();
 
@@ -864,7 +885,7 @@ impl WsConnection {
                         Some(Ok(WebSocketMessage::Binary(bytes))) => {
                             record_metrics(bytes.len());
                             // parse + forward into `incoming_tx`
-                            match decoder.decode(&bytes) {
+                            match decoder.decode_with(&bytes, parse) {
                                 Ok(msg) => if let Err(_e) = incoming_tx.unbounded_send(msg) {
                                     gloo_console::warn!("Incoming receiver dropped.");
                                     break;

@@ -1460,6 +1460,24 @@ impl __sdk::DbUpdate for DbUpdate {
         self.apply_to_client_cache_with_row_deduplication(cache, true)
     }
 
+    __sdk::__if_borrowed_update! {
+        fn try_parse_transaction(bytes: &[u8]) -> Option<Self> {
+            __sdk::try_parse_transaction(bytes, Self::with_table_capacity, |db_update, name, rows| {
+                let update = match (name.len(), name.as_bytes().first().copied()) {
+                    (17, Some(108)) if name == "logged_out_player" => __DbTableUpdate::logged_out_player(__sdk::TableUpdate::parse_borrowed(rows)?),
+                    (9, Some(109)) if name == "my_player" => __DbTableUpdate::my_player(__sdk::TableUpdate::parse_borrowed(rows)?),
+                    (6, Some(112)) if name == "person" => __DbTableUpdate::person(__sdk::TableUpdate::parse_borrowed(rows)?),
+                    (6, Some(112)) if name == "player" => __DbTableUpdate::player(__sdk::TableUpdate::parse_borrowed(rows)?),
+                    (6, Some(116)) if name == "test_d" => __DbTableUpdate::test_d(__sdk::TableUpdate::parse_borrowed(rows)?),
+                    (6, Some(116)) if name == "test_f" => __DbTableUpdate::test_f(__sdk::TableUpdate::parse_borrowed(rows)?),
+                    _ => return None,
+                };
+                db_update.append(update);
+                Some(())
+            })
+        }
+    }
+
 fn apply_to_client_cache_with_row_deduplication(&self, cache: &mut __sdk::ClientCache<RemoteModule>, deduplicate_rows: bool) -> AppliedDiff<'_> {
                 let mut diff = AppliedDiff { tables: Vec::with_capacity(self.tables.len()) };
         for update in &self.tables { match update {

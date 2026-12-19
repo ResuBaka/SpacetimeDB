@@ -495,6 +495,57 @@ with `on_initial` (8.66%). All five improved in every pair. Snapshot-only
 CPU rose 1.05% and 0.33% respectively. These comparisons overlap; the
 savings should not be added together.
 
+#### Borrowing live transactions from WebSocket payloads
+
+With regenerated Rust bindings and both `client-cache` and `retain-row-bytes`
+disabled, the SDK can read table names and packed rows directly from a
+WebSocket payload or a verified decompression buffer. It builds the typed
+update once and sends it through the same FIFO as other messages. No reference
+to the input allocation crosses that boundary. In particular, a small queued
+transaction cannot keep an oversized socket read buffer alive. Owned fields
+such as strings and vectors still allocate as needed.
+
+The direct parser accepts v2 transactions up to 16 KiB with one row group per
+table and fixed-size lists or empty offset lists. It also handles events and
+repeated table names. If any part fails, the entire tentative update is dropped
+before the normal parser runs. Active capture or debug logging, older bindings,
+snapshots and other message types use the original envelope path. The limit
+only controls the optimization; it imposes no new wire size limit.
+
+On Region 14, 122,474 of 124,637 live transactions (98.26%) decoded directly:
+103,162 uncompressed and 19,312 gzip. The remaining 2,163 included nonempty
+offset lists. Both builds and both snapshot APIs produced the same ordered
+digest across 124,644 messages and 384,303 callbacks. Seven alternating pairs
+on CPU 6 with matching dependency locks gave these median thread CPU times
+and median paired savings:
+
+| Workload | `31d899c45` | Borrowed | CPU saving | Faster pairs |
+|---|---:|---:|---:|---:|
+| Uncompressed transactions | 45.100 ms | 27.030 ms | 39.85% | 7/7 |
+| Gzip transactions | 111.082 ms | 104.373 ms | 5.78% | 7/7 |
+| All live transactions | 157.466 ms | 133.326 ms | 15.15% | 7/7 |
+| Full replay, `on_initial_rows` | 206.999 ms | 180.896 ms | 12.43% | 7/7 |
+| Full replay, `on_initial` | 207.219 ms | 182.271 ms | 12.01% | 7/7 |
+| Snapshots, `on_initial_rows` | 46.859 ms | 46.607 ms | 1.14% | 5/7 |
+| Snapshots, `on_initial` | 47.006 ms | 47.006 ms | −0.72% | 2/7 |
+
+Separate allocator-instrumented builds measured the following through
+callbacks. The last column simulates a stalled parser by retaining every
+decoder result before processing any callbacks.
+
+| Workload | Allocation calls, before → after | Requested bytes, before → after | Backlog heap, before → after |
+|---|---:|---:|---:|
+| Uncompressed transactions | 1,578,127 → 415,641 | 125,061,911 → 53,869,817 | 67.80 → 48.38 MiB |
+| Gzip transactions | 668,072 → 266,885 | 99,525,205 → 59,602,076 | 41.52 → 45.74 MiB |
+| All live transactions | 2,246,199 → 682,526 | 224,587,116 → 113,471,893 | 109.31 → 94.12 MiB |
+| Full replay | 2,417,908 → 854,235 | 310,768,774 → 199,653,551 | 115.85 → 100.66 MiB |
+
+Live allocation calls fell 69.61% and requested bytes fell 49.48%. The live
+backlog held 13.90% less heap overall. Typed rows can occupy more space than
+packed row lists: the gzip-only backlog grew 10.18%. Both versions used
+80-byte slots and released all measured backlog allocations when cleared.
+These figures do not predict process RSS or normal queue depth.
+
 ### Reproduction
 
 Use the [driver adapter](region_replay/build.py) with the `crafting-list`
@@ -546,6 +597,23 @@ and `--update-brotli`. Generate both files with `spacetime generate --no-config
 and the same schema. The generated tables, wire names, keys and row types must
 match the replay fixture. Both arms use the working tree SDK and the adapter
 replaces only the dispatch definitions in the scratch bindings.
+For the borrowed transaction comparison, use `--baseline 31d899c45
+--compare-sdk-dispatch BEFORE/mod.rs AFTER/mod.rs --update-brotli` instead.
+This pairs the previous generator with its SDK and the new generator with
+the working tree. Verify the two saved lockfiles match. In check mode an
+independent owned decode supplies the envelope digest; callbacks use the
+same connection decoder and generated parser as the timed pass.
+
+For heap measurements, repeat the build in another directory with
+`--allocations`. Run each instrumented binary with `WIRE counts tx borrow`
+and `WIRE queue tx borrow`. Substitute `raw-tx`, `compressed-tx` or `mixed`
+for `tx` to change the selection. `counts` measures a warmed pass through
+callbacks, adding the full requested size for every allocation and reallocation.
+`queue` keeps one decoder result per input until the end of the pass and
+reports live heap bytes before clearing the queue. It excludes the resident
+input, preallocated slots, allocator overhead and any native codec allocations
+outside the Rust global allocator. Use the uninstrumented build for timing.
+
 `--fixture` selects the exact cached generated bindings and starting lockfile
 used here. Without it, the adapter exports both from `f133c34a`. The pinned
 driver registers row listeners for all 23 live tables and batch listeners for

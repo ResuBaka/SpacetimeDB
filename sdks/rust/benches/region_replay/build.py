@@ -38,6 +38,7 @@ def prepare(app, out, fixture, baseline=SDK, runtime_detection=False):
     (driver / "main.rs").write_bytes(api_file("api/benches/sdk-small-gzip-native/main.rs"))
     shutil.copy(HERE / "zstd_wire.rs", driver / "zstd_wire.rs")
     shutil.copy(HERE / "check_decoder.rs", driver / "check_decoder.rs")
+    shutil.copy(HERE / "heap.rs", driver / "heap.rs")
     subprocess.run(["patch", "-p1", "-i", HERE / "driver.patch"], cwd=driver, check=True)
     dep = ('spacetimedb-sdk={path="../sdk/sdks/rust",default-features=false,'
            'features=["streaming-decompression","native-small-gzip","tokio-websockets-rustls"]}')
@@ -60,6 +61,8 @@ path="zstd_wire.rs"
 [[bin]]
 name="check-decoder"
 path="check_decoder.rs"
+[features]
+allocation-probe=[]
 [dependencies]
 {detect}
 bytes="1"
@@ -77,7 +80,7 @@ debug="line-tables-only"
     return api_file("api/benches/sdk-live/context.rs").decode()
 
 
-def build(out, context, arm, compare_simd_offsets=False, working_tree=False):
+def build(out, context, arm, compare_simd_offsets=False, working_tree=False, allocations=False):
     sdk = out / "sdk/sdks/rust"
     if arm == "candidate" or compare_simd_offsets or working_tree:
         # Include the BSATN and envelope decoders. Use fresh mtimes so Cargo
@@ -93,6 +96,10 @@ def build(out, context, arm, compare_simd_offsets=False, working_tree=False):
         f.write(context)
         f.write("""
 impl<M: SpacetimeModule> DbContextImpl<M> {
+    pub fn replay_transaction(&self, update: M::DbUpdate) {
+        self.process_message(ParsedMessage::TransactionUpdate(update)).unwrap();
+    }
+
     pub fn replay_message(&self, msg: ws::v2::ServerMessage) {
         use ws::v2::ServerMessage::*;
         self.process_message(match msg {
@@ -127,10 +134,42 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
             }
         }
         """
+    # Keep hashing the complete owned envelope in check mode only. Callbacks
+    # must come from the same decoder and generated parser as the timed pass.
+    apply = "ctx.replay_message(self.decode(wire).unwrap());"
+    queued = "(false, self.decode(wire).unwrap())"
+    if "fn decode_with<" in (sdk / "src/compression.rs").read_text():
+        queued = """
+        use crate::compression::Incoming;
+        use crate::spacetime_module::DbUpdate as _;
+        let msg = self.0.decode_with(wire, M::DbUpdate::try_parse_transaction).unwrap();
+        (matches!(msg, Incoming::Transaction(_)), msg)
+        """
+        apply = """
+        use crate::compression::Incoming;
+        use crate::spacetime_module::DbUpdate as _;
+        match self.0.decode_with(wire, M::DbUpdate::try_parse_transaction).unwrap() {
+            Incoming::Transaction(update) => ctx.replay_transaction(update),
+            Incoming::Message(message) => ctx.replay_message(message),
+        }
+        """
+    replay += f"""
+    impl ReplayDecoder {{
+        pub fn queued<M: crate::spacetime_module::SpacetimeModule>(
+            &mut self, wire: &bytes::Bytes
+        ) -> (bool, impl Sized + use<M>) {{ {queued} }}
+
+        pub fn apply<M: crate::spacetime_module::SpacetimeModule>(
+            &mut self, wire: &bytes::Bytes, ctx: &crate::db_connection::DbContextImpl<M>
+        ) {{ {apply} }}
+    }}
+    """
     lib.write_text(lib.read_text().replace("pub fn buffered(", replay + "pub fn buffered("))
     target = out / "target"
     features = (["--features", "simd-row-offsets"]
                 if compare_simd_offsets and arm == "candidate" else [])
+    if allocations:
+        features.extend(["--features", "allocation-probe"])
     subprocess.run(["cargo", "build", "--release", "--offline", *features, "--target-dir", target,
                     "--manifest-path", out / "driver/Cargo.toml"], cwd=ROOT, check=True)
     shutil.copy(target / "release/sdk-live", out / arm)
@@ -150,8 +189,12 @@ if __name__ == "__main__":
                          help="use working tree sources for both builds and enable simd-row-offsets only on candidate")
     compare.add_argument("--compare-dispatch", type=Path, nargs=2, metavar=("BEFORE", "AFTER"),
                          help="use the working tree SDK and replace only update dispatch from two generated mod.rs files")
+    compare.add_argument("--compare-sdk-dispatch", type=Path, nargs=2, metavar=("BEFORE", "AFTER"),
+                         help="compare the baseline SDK and dispatch against the working tree SDK and new dispatch")
     parser.add_argument("--update-brotli", action="store_true",
-                        help="use the workspace Brotli versions for both builds instead of the fixture versions")
+                         help="use the workspace Brotli versions for both builds instead of the fixture versions")
+    parser.add_argument("--allocations", action="store_true",
+                        help="build instrumented binaries for counts and queue modes; do not time these")
     args = parser.parse_args()
     os.umask(0o077)
     out = args.out.resolve()
@@ -169,17 +212,20 @@ if __name__ == "__main__":
     if args.compare_simd_offsets:
         # Declaring the feature on the driver also pins the optional dependency
         # in the saved lockfiles, even for the build with SIMD disabled.
-        with (out / "driver/Cargo.toml").open("a") as manifest:
-            manifest.write('\n[features]\nsimd-row-offsets=["spacetimedb-sdk/simd-row-offsets"]\n')
-    if args.compare_dispatch:
+        manifest = out / "driver/Cargo.toml"
+        manifest.write_text(manifest.read_text().replace(
+            "[features]", '[features]\nsimd-row-offsets=["spacetimedb-sdk/simd-row-offsets"]'))
+    generated = args.compare_dispatch or args.compare_sdk_dispatch
+    if generated:
         bindings = out / "game_module/src/module_bindings/mod.rs"
         start = "pub struct DbUpdate {"
         end = "pub struct RemoteModule;"
         prefix, rest = bindings.read_text().split(start)
         _, suffix = rest.split(end)
     for i, arm in enumerate(("base", "candidate")):
-        if args.compare_dispatch:
-            _, rest = args.compare_dispatch[i].read_text().split(start)
+        if generated:
+            _, rest = generated[i].read_text().split(start)
             dispatch, _ = rest.split(end)
             bindings.write_text(prefix + start + dispatch + end + suffix)
-        build(out, context, arm, args.compare_simd_offsets, working_tree=bool(args.compare_dispatch))
+        build(out, context, arm, args.compare_simd_offsets, working_tree=bool(args.compare_dispatch),
+              allocations=args.allocations)

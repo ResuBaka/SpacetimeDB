@@ -198,6 +198,61 @@ mod sparse_dispatch_tests {
     }
 
     #[test]
+    fn borrowed_transaction_owns_rows_and_falls_back_atomically() {
+        use __ws::v2::{
+            EventTableRows, PersistentTableRows, QuerySetUpdate, ServerMessage, TableUpdate, TableUpdateRows,
+            TransactionUpdate,
+        };
+        let frame = |name: &'static str, inserts, repeat| {
+            let group = TableUpdateRows::PersistentTable(PersistentTableRows {
+                inserts,
+                deletes: rows(11),
+            });
+            let sets = [
+                TableUpdate {
+                    table_name: "person".into(),
+                    rows: [TableUpdateRows::EventTable(EventTableRows { events: rows(1) })].into(),
+                },
+                TableUpdate {
+                    table_name: name.into(),
+                    rows: vec![group; repeat].into(),
+                },
+            ]
+            .map(|table| QuerySetUpdate {
+                query_set_id: __ws::common::QuerySetId::new(1),
+                tables: [table].into(),
+            });
+            __sats::bsatn::to_vec(&ServerMessage::TransactionUpdate(TransactionUpdate {
+                query_sets: sets.into(),
+            }))
+            .unwrap()
+        };
+        let bytes = frame("person", rows(2), 1);
+        for end in 0..bytes.len() {
+            assert!(DbUpdate::try_parse_transaction(&bytes[..end]).is_none());
+        }
+        assert!(DbUpdate::try_parse_transaction(&frame("persox", rows(2), 1)).is_none());
+        assert!(DbUpdate::try_parse_transaction(&frame("person", rows(2), 2)).is_none());
+        let invalid = __ws::common::BsatnRowList::new(__ws::common::RowSizeHint::FixedSize(1), vec![0].into());
+        assert!(DbUpdate::try_parse_transaction(&frame("person", invalid, 1)).is_none());
+        let parsed = DbUpdate::try_parse_transaction(&bytes);
+        drop(bytes);
+        if cfg!(feature = "client-cache") {
+            assert!(parsed.is_none());
+            return;
+        }
+        let parsed = parsed.unwrap();
+        let [__DbTableUpdate::person(update)] = &parsed.tables[..] else {
+            panic!("expected merged updates")
+        };
+        assert_eq!(
+            update.inserts().iter().map(|r| r.row.name.as_str()).collect::<Vec<_>>(),
+            ["person-1", "person-2"]
+        );
+        assert_eq!(update.deletes()[0].row.id, 11);
+    }
+
+    #[test]
     fn transaction_chunks_merge_across_query_sets_without_losing_deletes() {
         let table_update = |id| __ws::v2::TableUpdate {
             table_name: "person".into(),

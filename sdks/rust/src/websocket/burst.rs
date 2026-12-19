@@ -1,11 +1,11 @@
 //! Bounded, ordered decoding for short frames already available on a native socket.
 
-use super::{NativeStream, WebSocketError, WebSocketMessage, WebSocketStream, WsConnection, WsError};
-use crate::compression::ConnectionDecoder;
+use super::{NativeStream, WebSocketError, WebSocketMessage, WebSocketStream, WsError};
+use crate::compression::{ConnectionDecoder, Incoming};
 use bytes::Bytes;
 use futures::{FutureExt, TryStreamExt};
 use futures_channel::mpsc::UnboundedSender;
-use spacetimedb_client_api_messages::websocket::{common::SERVER_MSG_COMPRESSION_TAG_NONE, v2::ServerMessage};
+use spacetimedb_client_api_messages::websocket::common::SERVER_MSG_COMPRESSION_TAG_NONE;
 use std::collections::VecDeque;
 use tokio::task::{self, JoinHandle};
 
@@ -13,32 +13,40 @@ const FRAMES: usize = 192;
 const BATCHES: usize = 8;
 const MAX_BYTES: usize = 4096;
 
-type Incoming = Result<Option<WebSocketMessage>, WebSocketError>;
+type SocketItem = Result<Option<WebSocketMessage>, WebSocketError>;
 
-#[derive(Default)]
-pub(super) struct Burst {
+pub(super) struct Burst<T> {
     // Lookahead may include a control frame, error or EOF. Let the usual
     // message loop handle it before polling the socket again.
-    pub(super) queued: Option<Incoming>,
-    batches: VecDeque<JoinHandle<Vec<Frame>>>,
+    pub(super) queued: Option<SocketItem>,
+    batches: VecDeque<JoinHandle<Vec<Frame<T>>>>,
+    parse: fn(&[u8]) -> Option<T>,
 }
 
-enum Frame {
-    Ready(Result<ServerMessage, WsError>),
+enum Frame<T> {
+    Ready(Result<Incoming<T>, WsError>),
     Serial(Bytes),
 }
 
 // A bounded burst may exceed Tokio's cooperative read budget. Never wait for
 // another frame just to fill a batch.
-fn poll_frame(sock: &mut WebSocketStream<NativeStream>) -> Option<Incoming> {
+fn poll_frame(sock: &mut WebSocketStream<NativeStream>) -> Option<SocketItem> {
     task::unconstrained(sock.try_next()).now_or_never()
 }
 
-impl Burst {
+impl<T: Send + 'static> Burst<T> {
+    pub(super) fn new(parse: fn(&[u8]) -> Option<T>) -> Self {
+        Self {
+            queued: None,
+            batches: VecDeque::new(),
+            parse,
+        }
+    }
+
     pub(super) async fn before_select(
         &mut self,
         sock: &mut WebSocketStream<NativeStream>,
-        tx: &UnboundedSender<ServerMessage>,
+        tx: &UnboundedSender<Incoming<T>>,
         decoder: &mut ConnectionDecoder,
     ) {
         if self.batches.len() == BATCHES {
@@ -80,23 +88,25 @@ impl Burst {
         frames.push(first);
         frames.push(second);
         frames.extend(std::iter::from_fn(next_short).take(FRAMES - 2));
-        self.batches
-            .push_back(task::spawn_blocking(move || frames.into_iter().map(decode).collect()));
+        let parse = self.parse;
+        self.batches.push_back(task::spawn_blocking(move || {
+            frames.into_iter().map(|bytes| decode(bytes, parse)).collect()
+        }));
         None
     }
 
-    pub(super) async fn drain(&mut self, tx: &UnboundedSender<ServerMessage>, decoder: &mut ConnectionDecoder) {
+    pub(super) async fn drain(&mut self, tx: &UnboundedSender<Incoming<T>>, decoder: &mut ConnectionDecoder) {
         while !self.batches.is_empty() {
             self.deliver_oldest(tx, decoder).await;
         }
     }
 
-    async fn deliver_oldest(&mut self, tx: &UnboundedSender<ServerMessage>, decoder: &mut ConnectionDecoder) {
+    async fn deliver_oldest(&mut self, tx: &UnboundedSender<Incoming<T>>, decoder: &mut ConnectionDecoder) {
         let batch = self.batches.pop_front().unwrap();
         for frame in batch.await.expect("frame decoder panicked") {
             let result = match frame {
                 Frame::Ready(result) => result,
-                Frame::Serial(bytes) => decoder.decode(&bytes),
+                Frame::Serial(bytes) => decoder.decode_with(&bytes, self.parse),
             };
             match result {
                 Ok(msg) => {
@@ -110,16 +120,16 @@ impl Burst {
     }
 }
 
-fn decode(bytes: Bytes) -> Frame {
+fn decode<T>(bytes: Bytes, parse: fn(&[u8]) -> Option<T>) -> Frame<T> {
     if bytes.first() == Some(&SERVER_MSG_COMPRESSION_TAG_NONE) {
-        return Frame::Ready(WsConnection::parse_response(&bytes));
+        return Frame::Ready(Incoming::from_plain(&bytes[1..], parse));
     }
     #[cfg(all(feature = "native-small-gzip", not(target_arch = "wasm32")))]
     {
         thread_local! {
             static GZIP: std::cell::RefCell<crate::native_small_gzip::SmallGzip> = Default::default();
         }
-        if let Some(result) = GZIP.with_borrow_mut(|gzip| gzip.try_decode(&bytes)) {
+        if let Some(result) = GZIP.with_borrow_mut(|gzip| gzip.try_decode_with(&bytes, parse)) {
             return Frame::Ready(result);
         }
     }

@@ -1,9 +1,12 @@
 //! Bounded, connection-local fast path. `None` means replay the original frame
 //! through the ordinary decoder, including its error and trailer handling.
+use crate::compression::Incoming;
 use crate::streaming_decompression::{SMALL_PLAIN_BYTES, SMALL_WIRE_BYTES};
 use crate::websocket::WsError;
 use libdeflater::Decompressor;
-use spacetimedb_client_api_messages::websocket::{common::SERVER_MSG_COMPRESSION_TAG_GZIP, v2::ServerMessage};
+use spacetimedb_client_api_messages::websocket::common::SERVER_MSG_COMPRESSION_TAG_GZIP;
+#[cfg(test)]
+use spacetimedb_client_api_messages::websocket::v2::ServerMessage;
 
 // Reuse the output alongside libdeflate's tables. Keep both out of the
 // connection future, and allocate neither until the first eligible frame.
@@ -12,7 +15,17 @@ const OUTPUT_LIMIT: usize = 16 * 1024;
 pub(crate) struct SmallGzip(Option<(Decompressor, Box<[u8]>)>);
 
 impl SmallGzip {
+    #[cfg(test)]
     pub(crate) fn try_decode(&mut self, wire: &[u8]) -> Option<Result<ServerMessage, WsError>> {
+        self.try_decode_with::<std::convert::Infallible>(wire, |_| None)
+            .map(|result| result.map(|Incoming::Message(message)| message))
+    }
+
+    pub(crate) fn try_decode_with<T>(
+        &mut self,
+        wire: &[u8],
+        parse: fn(&[u8]) -> Option<T>,
+    ) -> Option<Result<Incoming<T>, WsError>> {
         // Only the simple gzip header (in particular, no unverified FHCRC) and
         // a single final dynamic block. Fixed codes include reserved symbols
         // that libdeflate and zlib don't handle identically.
@@ -37,16 +50,14 @@ impl SmallGzip {
         }
         let bytes = &scratch[..n];
         if wire.len() <= SMALL_WIRE_BYTES && n < SMALL_PLAIN_BYTES {
-            return Some(
-                spacetimedb_sats::bsatn::from_slice(bytes).map_err(|source| WsError::DeserializeMessage { source }),
-            );
+            return Some(Incoming::from_plain(bytes, parse));
         }
         // The streaming decoder owns snapshot validation and reports different
         // errors on short fields. Only bypass it on a successful v2 transaction.
         if bytes.first() != Some(&4) {
             return None;
         }
-        spacetimedb_sats::bsatn::from_slice(bytes).ok().map(Ok)
+        Incoming::from_plain(bytes, parse).ok().map(Ok)
     }
 }
 
@@ -324,6 +335,17 @@ mod tests {
         let dec = &mut SmallGzip::default();
         let decoded = dec.try_decode(&wire).unwrap().unwrap();
         let allocation = dec.0.as_ref().unwrap().1.as_ptr();
+        let result = dec
+            .try_decode_with(&wire, |plain| Some(plain.as_ptr()))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Incoming::Transaction(ptr) if ptr == allocation));
+        let mut corrupt = wire.clone();
+        let crc = corrupt.len() - 8;
+        corrupt[crc] ^= 1;
+        assert!(dec
+            .try_decode_with::<()>(&corrupt, |_| panic!("unverified bytes"))
+            .is_none());
         // A subsequent frame may overwrite the scratch space immediately.
         dec.try_decode(&empty_tx(2, false, 0)).unwrap().unwrap();
         assert_eq!(dec.0.as_ref().unwrap().1.as_ptr(), allocation);

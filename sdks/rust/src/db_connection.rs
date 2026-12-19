@@ -5,8 +5,9 @@
 //!
 //! Broadly speaking, the Rust SDK works by having a background Tokio worker [`WsConnection`]
 //! send and receive raw messages.
-//! Incoming messages are then parsed by the [`parse_loop`] into domain types in [`ParsedMessage`],
-//! which are processed and applied to the client cache state
+//! The decoder can build typed transactions directly from a borrowed frame.
+//! [`parse_loop`] forwards these in order and parses all other messages into
+//! [`ParsedMessage`]s, which are processed and applied to the client cache state
 //! when a user calls `DbConnection::advance_one_message` or its friends.
 //!
 //! Callbacks may access the database context through an `EventContext`,
@@ -28,6 +29,7 @@ use crate::{
         ReducerCallbacks, RowCallback, UpdateCallback,
     },
     client_cache::TableHandle,
+    compression::Incoming,
     spacetime_module::{AbstractEventContext, DbConnection, DbUpdate, InModule, SpacetimeModule},
     subscription::{PendingUnsubscribeResult, SubscriptionHandleImpl, SubscriptionManager},
     websocket::{WsConnection, WsParams},
@@ -1052,8 +1054,12 @@ but you must call one of them, or else the connection will never progress.
             source: InternalError::new("Failed to initiate WebSocket connection").with_cause(source),
         })?;
 
-        let (_websocket_loop_handle, raw_msg_recv, raw_msg_send) =
-            ws_connection.spawn_message_loop(&handle, extra_logging.clone(), payload_capture);
+        let (_websocket_loop_handle, raw_msg_recv, raw_msg_send) = ws_connection.spawn_message_loop(
+            &handle,
+            extra_logging.clone(),
+            payload_capture,
+            M::DbUpdate::try_parse_transaction,
+        );
         let (_parse_loop_handle, parsed_recv_chan) =
             spawn_parse_loop::<M>(raw_msg_recv, &handle, extra_logging.clone());
         let parsed_recv_chan = Arc::new(TokioMutex::new(parsed_recv_chan));
@@ -1099,7 +1105,7 @@ but you must call one of them, or else the connection will never progress.
             source: InternalError::new("Failed to initiate WebSocket connection").with_cause(source),
         })?;
 
-        let (raw_msg_recv, raw_msg_send) = ws_connection.spawn_message_loop();
+        let (raw_msg_recv, raw_msg_send) = ws_connection.spawn_message_loop(M::DbUpdate::try_parse_transaction);
         let parsed_recv_chan = spawn_parse_loop::<M>(raw_msg_recv, extra_logging.clone());
         let parsed_recv_chan = Arc::new(StdMutex::new(parsed_recv_chan));
 
@@ -1441,7 +1447,7 @@ enum ParsedMessage<M: SpacetimeModule> {
 
 #[cfg(not(feature = "browser"))]
 fn spawn_parse_loop<M: SpacetimeModule>(
-    raw_message_recv: mpsc::UnboundedReceiver<ws::v2::ServerMessage>,
+    raw_message_recv: mpsc::UnboundedReceiver<Incoming<M::DbUpdate>>,
     handle: &runtime::Handle,
     extra_logging: Option<SharedCell<File>>,
 ) -> (tokio::task::JoinHandle<()>, mpsc::UnboundedReceiver<ParsedMessage<M>>) {
@@ -1452,7 +1458,7 @@ fn spawn_parse_loop<M: SpacetimeModule>(
 
 #[cfg(feature = "browser")]
 fn spawn_parse_loop<M: SpacetimeModule>(
-    raw_message_recv: mpsc::UnboundedReceiver<ws::v2::ServerMessage>,
+    raw_message_recv: mpsc::UnboundedReceiver<Incoming<M::DbUpdate>>,
     extra_logging: Option<SharedCell<File>>,
 ) -> mpsc::UnboundedReceiver<ParsedMessage<M>> {
     let (parsed_message_send, parsed_message_recv) = mpsc::unbounded();
@@ -1463,11 +1469,21 @@ fn spawn_parse_loop<M: SpacetimeModule>(
 /// A loop which reads raw WS messages from `recv`, parses them into domain types,
 /// and pushes the [`ParsedMessage`]s into `send`.
 async fn parse_loop<M: SpacetimeModule>(
-    mut recv: mpsc::UnboundedReceiver<ws::v2::ServerMessage>,
+    mut recv: mpsc::UnboundedReceiver<Incoming<M::DbUpdate>>,
     send: mpsc::UnboundedSender<ParsedMessage<M>>,
     extra_logging: Option<SharedCell<File>>,
 ) {
     while let Some(msg) = recv.next().await {
+        // Both forms use the same FIFO, including fallbacks and subscription
+        // boundaries. Debug logging always requests the original envelope.
+        let msg = match msg {
+            Incoming::Message(message) => message,
+            Incoming::Transaction(update) => {
+                send.unbounded_send(ParsedMessage::TransactionUpdate(update))
+                    .expect("Failed to send ParsedMessage to main thread");
+                continue;
+            }
+        };
         debug_log(&extra_logging, |file| {
             writeln!(file, "`parse_loop`: Got raw message: {msg:?}")
         });

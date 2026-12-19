@@ -12,7 +12,7 @@ use crate::{
 };
 #[cfg(any(feature = "client-cache", feature = "retain-row-bytes", test))]
 use bytes::Bytes;
-use spacetimedb_client_api_messages::websocket::{self as ws, common::RowListLen as _, v2::BsatnRowList};
+use spacetimedb_client_api_messages::websocket::{self as ws, v2::BsatnRowList};
 use spacetimedb_lib::{bsatn, de::DeserializeOwned};
 use std::fmt::Debug;
 
@@ -127,6 +127,13 @@ where
         _event: &<Self::Module as SpacetimeModule>::EventContext,
         _callbacks: &mut DbCallbacks<Self::Module>,
     ) {
+    }
+
+    /// Decode directly from a complete, uncompressed BSATN transaction.
+    /// This is speculative: no callbacks or other side effects. Returning
+    /// `None` leaves validation and error reporting to the owned decoder.
+    fn try_parse_transaction(_bytes: &[u8]) -> Option<Self> {
+        None
     }
 
     fn parse_update(update: ws::v2::TransactionUpdate) -> crate::Result<Self> {
@@ -449,6 +456,39 @@ fn single_pair(rows: &[ws::v2::TableUpdateRows]) -> Option<(&[u8], &[u8])> {
 }
 
 impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
+    /// Construct just the typed rows while the original frame is still alive.
+    #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+    pub fn parse_borrowed(mut rows: crate::wire_update::Rows<'_>) -> Option<Self> {
+        let decode = |bytes: &[u8]| {
+            Some(WithBsatn {
+                row: bsatn::from_slice(bytes).ok()?,
+                bsatn: [],
+            })
+        };
+        let rows = if rows.deletes.len() == 1 && rows.inserts.len() == 1 {
+            TableRows::Pair(Box::new([decode(rows.deletes.next()?)?, decode(rows.inserts.next()?)?]))
+        } else {
+            let list = |chunks: std::slice::ChunksExact<'_, u8>| {
+                // A bogus one-byte stride must not preallocate thousands of
+                // large typed rows before the first decode can fail.
+                let mut values = Vec::with_capacity(chunks.len().min(64));
+                for bytes in chunks {
+                    values.push(decode(bytes)?);
+                }
+                Some(values)
+            };
+            TableRows::Lists(RowLists {
+                deletes: list(rows.deletes)?,
+                inserts: list(rows.inserts)?,
+            })
+        };
+        Some(Self {
+            rows,
+            present: true,
+            initial: false,
+        })
+    }
+
     /// Decode one initial query result into this table's accumulated inserts.
     /// Even an empty list means the table is present in the snapshot.
     pub fn append_initial_rows(&mut self, rows: BsatnRowList) -> crate::Result<()> {
@@ -530,7 +570,12 @@ impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
             }];
             return Ok(());
         }
-        sink.reserve(raw_rows.len());
+        // The borrowed decoder falls back here for unsupported or malformed
+        // lists. Validate before dividing by the stride or slicing by offsets.
+        let count = raw_rows
+            .checked_len()
+            .ok_or_else(|| InternalError::failed_parse(std::any::type_name::<Row>(), "row list boundaries"))?;
+        sink.reserve(count);
         #[cfg(any(feature = "client-cache", feature = "retain-row-bytes"))]
         for bsatn in raw_rows {
             let row = Self::decode_row(&bsatn)?;
@@ -656,6 +701,28 @@ mod table_update_append_tests {
             })]),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn invalid_live_ranges_fail_before_iteration() {
+        for hint in [
+            RowSizeHint::FixedSize(0),
+            RowSizeHint::FixedSize(3),
+            RowSizeHint::RowOffsets([4, 0].into()),
+            RowSizeHint::RowOffsets([0, 9].into()),
+            RowSizeHint::RowOffsets([u64::MAX].into()),
+        ] {
+            let rows = BsatnRowList::new(hint, vec![0; 8].into());
+            let table = ws::v2::TableUpdate {
+                table_name: "test".into(),
+                rows: [ws::v2::TableUpdateRows::PersistentTable(ws::v2::PersistentTableRows {
+                    deletes: raw_rows(&[1]),
+                    inserts: rows,
+                })]
+                .into(),
+            };
+            assert!(TableUpdate::<u32>::parse_table_update(table).is_err());
+        }
     }
 
     #[test]

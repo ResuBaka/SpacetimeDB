@@ -24,6 +24,8 @@ mod spacetime_module;
 mod streaming_decompression;
 mod subscription;
 mod websocket;
+#[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+mod wire_update;
 
 pub mod credentials;
 pub mod db_context;
@@ -51,6 +53,21 @@ macro_rules! __if_client_cache {
     ($($item:item)*) => {};
 }
 
+// Test SDK features here, not in the application compiling generated code.
+#[doc(hidden)]
+#[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+#[macro_export]
+macro_rules! __if_borrowed_update {
+    ($($item:item)*) => { $($item)* };
+}
+
+#[doc(hidden)]
+#[cfg(any(feature = "client-cache", feature = "retain-row-bytes"))]
+#[macro_export]
+macro_rules! __if_borrowed_update {
+    ($($item:item)*) => {};
+}
+
 pub use spacetime_module::SubscriptionHandle;
 pub use spacetimedb_client_api_messages::websocket::v1::Compression;
 pub use spacetimedb_lib::{ConnectionId, Identity, ScheduleAt, TimeDuration, Timestamp, Uuid};
@@ -72,7 +89,6 @@ pub mod __codegen {
 
     /// Generated updates can use callback order throughout when there is no cache to apply.
     pub const CLIENT_CACHE: bool = cfg!(feature = "client-cache");
-    pub use crate::__if_client_cache;
     pub use crate::callbacks::{CallbackId, DbCallbacks};
     #[cfg(feature = "client-cache")]
     pub use crate::client_cache::UniqueConstraintHandle;
@@ -87,10 +103,13 @@ pub mod __codegen {
     };
     pub use crate::subscription::{OnEndedCallback, SubscriptionBuilder, SubscriptionHandleImpl};
     pub use crate::table::{InitialRows, TableLike, WithDelete, WithInsert, WithUpdate};
+    #[cfg(not(any(feature = "client-cache", feature = "retain-row-bytes")))]
+    pub use crate::wire_update::try_parse_transaction;
     pub use crate::{
         ConnectionId, DbConnectionBuilder, DbContext, Event, EventTable, Identity, ReducerEvent, ScheduleAt, Table,
         TableAccessor, TableWithPrimaryKey, TimeDuration, Timestamp, Uuid,
     };
+    pub use crate::{__if_borrowed_update, __if_client_cache};
 }
 
 #[doc(hidden)]

@@ -1,6 +1,12 @@
 --- a/main.rs
 +++ b/main.rs
-@@ -84,15 +84,17 @@
+@@ -12,2 +12,5 @@
++#[cfg(feature = "allocation-probe")]
++mod heap;
++#[cfg(not(feature = "allocation-probe"))]
+ #[global_allocator]
+ static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+@@ -84,15 +87,17 @@
      db.db
          .craft_event()
          .on_insert(|_, r| callback::<CHECK, TIME, _>(1, "craft_event", r, None));
@@ -21,17 +27,24 @@
      })+} }
      initial!(
          active_buff_state,
-@@ -151,3 +153,3 @@
+@@ -151,8 +156,8 @@
 -fn apply<const CHECK: bool>(c: &Ctx, decoder: &mut ReplayDecoder, frame: &[u8]) {
+-    let msg = decoder.decode(black_box(frame)).unwrap();
 +fn apply<const CHECK: bool>(c: &Ctx, decoder: &mut ReplayDecoder, frame: &bytes::Bytes) {
-     let msg = decoder.decode(black_box(frame)).unwrap();
      if CHECK {
-@@ -174,3 +176,3 @@
++        let msg = decoder.decode(black_box(frame)).unwrap();
+         hash(&[0xff]);
+         hash(&bsatn::to_vec(&msg).unwrap());
+     }
+-    c.replay_message(msg);
++    decoder.apply(black_box(frame), c);
+ }
+@@ -174,3 +179,3 @@
  fn main() {
 -    let bytes = fs::read(env::args_os().nth(1).unwrap()).unwrap();
 +    let bytes = bytes::Bytes::from(fs::read(env::args_os().nth(1).unwrap()).unwrap());
      let mut src = &bytes[..];
-@@ -181,8 +183,22 @@
+@@ -181,8 +186,22 @@
          let len = usize::try_from(u64::from_le_bytes(src[1..9].try_into().unwrap())).unwrap();
          let tag = src[0];
          let (wire, next) = src[9..].split_at(len);
@@ -56,7 +69,20 @@
          }
          src = next;
      }
-@@ -213,6 +229,7 @@
+@@ -195,2 +214,12 @@
+     match env::args().nth(2).unwrap().as_str() {
++        #[cfg(feature = "allocation-probe")]
++        mode @ ("counts" | "queue") => {
++            let c = context::<false, false>();
++            run(&c, &mut decoder);
++            if mode == "counts" {
++                heap::count(|| run(&c, &mut decoder));
++            } else {
++                heap::backlog(&frames, |f| decoder.queued::<RemoteModule>(f));
++            }
++        }
+         "check" => {
+@@ -213,6 +242,7 @@
                  run(&c, &mut decoder);
              }
              let elapsed = cpu_ns() - t;

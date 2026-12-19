@@ -1569,6 +1569,26 @@ fn print_db_update_defn(module: &ModuleDef, visibility: CodegenVisibility, out: 
 
     // Group names by byte length and first byte to narrow the comparisons
     // for large schemas. The guard still checks the entire wire name.
+    let dispatch = |out: &mut Indenter, borrowed: bool| {
+        for (name, accessor_name, _) in iter_table_names_and_types(module, visibility) {
+            let parse = if borrowed {
+                "__sdk::TableUpdate::parse_borrowed(rows)?".to_owned()
+            } else {
+                format!(
+                    "{}::parse_table_update(table_update)?",
+                    table_module_name(accessor_name)
+                )
+            };
+            writeln!(
+                out,
+                "({}, Some({})) if name == {:?} => __DbTableUpdate::{}({parse}),",
+                name.len(),
+                name.as_bytes()[0],
+                name.deref(),
+                table_method_name(accessor_name),
+            );
+        }
+    };
     out.delimited_block(
         "
 impl TryFrom<__ws::v2::TransactionUpdate> for DbUpdate {
@@ -1580,19 +1600,7 @@ impl TryFrom<__ws::v2::TransactionUpdate> for DbUpdate {
                 let name = &table_update.table_name[..];
                 let update = match (name.len(), name.as_bytes().first().copied()) {
 ",
-        |out| {
-            for (name, accessor_name, _) in iter_table_names_and_types(module, visibility) {
-                writeln!(
-                    out,
-                    "({}, Some({})) if name == {:?} => __DbTableUpdate::{}({}::parse_table_update(table_update)?),",
-                    name.len(),
-                    name.as_bytes()[0],
-                    name.deref(),
-                    table_method_name(accessor_name),
-                    table_module_name(accessor_name),
-                );
-            }
-        },
+        |out| dispatch(out, false),
         "
                 _ => {
                     return Err(__sdk::InternalError::unknown_name(
@@ -1628,6 +1636,29 @@ impl __sdk::InModule for DbUpdate {{
                 out,
                 "fn apply_to_client_cache(&self, cache: &mut __sdk::ClientCache<RemoteModule>) -> AppliedDiff<'_> {{\n    self.apply_to_client_cache_with_row_deduplication(cache, true)\n}}\n"
             );
+            if table_count != 0 {
+                // rustfmt leaves macro bodies untouched.
+                writeln!(
+                    out,
+                    "__sdk::__if_borrowed_update! {{
+    fn try_parse_transaction(bytes: &[u8]) -> Option<Self> {{
+        __sdk::try_parse_transaction(bytes, Self::with_table_capacity, |db_update, name, rows| {{
+            let update = match (name.len(), name.as_bytes().first().copied()) {{"
+                );
+                out.indent(4);
+                dispatch(out, true);
+                out.dedent(4);
+                writeln!(
+                    out,
+                    "                _ => return None,
+            }};
+            db_update.append(update);
+            Some(())
+        }})
+    }}
+}}\n"
+                );
+            }
             out.delimited_block(
                 "fn apply_to_client_cache_with_row_deduplication(&self, cache: &mut __sdk::ClientCache<RemoteModule>, deduplicate_rows: bool) -> AppliedDiff<'_> {",
                 |out| {

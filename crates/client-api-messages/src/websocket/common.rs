@@ -171,6 +171,22 @@ impl ByteListLen for BsatnRowList {
 }
 
 impl BsatnRowList {
+    /// Return the row count only if every range used by `get` and
+    /// `iter_slices` is in bounds. Duplicate offsets encode empty rows.
+    #[inline]
+    pub fn checked_len(&self) -> Option<usize> {
+        let len = self.rows_data.len();
+        match &self.size_hint {
+            RowSizeHint::FixedSize(width) => {
+                let width = usize::from(*width);
+                (width != 0 && len.is_multiple_of(width)).then(|| len / width)
+            }
+            RowSizeHint::RowOffsets(offsets) => {
+                (offsets.last().is_none_or(|&end| end <= len as u64) && offsets.is_sorted()).then_some(offsets.len())
+            }
+        }
+    }
+
     /// The advertised stride and packed bytes, for schema-aware bulk decoding.
     /// The caller must verify the stride and payload length against the row type.
     #[inline]

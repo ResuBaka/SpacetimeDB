@@ -13,8 +13,28 @@ use ws::common::{
 #[cfg(not(target_arch = "wasm32"))]
 mod brotli_scratch;
 
-#[cfg(not(target_arch = "wasm32"))]
 const TRANSACTION_LIMIT: usize = 16 * 1024;
+
+/// A successfully parsed update owns only its domain rows. All other messages
+/// still travel through the ordinary envelope and parse loop.
+pub(crate) enum Incoming<T> {
+    Message(ServerMessage),
+    Transaction(T),
+}
+
+impl<T> Incoming<T> {
+    pub(crate) fn from_plain(plain: &[u8], parse: fn(&[u8]) -> Option<T>) -> Result<Self, WsError> {
+        if plain.len() <= TRANSACTION_LIMIT
+            && plain.first() == Some(&4)
+            && let Some(update) = parse(plain)
+        {
+            return Ok(Self::Transaction(update));
+        }
+        spacetimedb_sats::bsatn::from_slice(plain)
+            .map(Self::Message)
+            .map_err(|source| WsError::DeserializeMessage { source })
+    }
+}
 
 /// One per WebSocket. Reuse allocations, but start each independent message
 /// with empty history and a fresh checksum.
@@ -32,23 +52,34 @@ pub(crate) struct ConnectionDecoder {
 }
 
 impl ConnectionDecoder {
+    #[cfg(any(test, not(feature = "browser")))]
     pub(crate) fn decode(&mut self, wire: &Bytes) -> Result<ServerMessage, WsError> {
+        let Incoming::Message(message) = self.decode_with::<std::convert::Infallible>(wire, |_| None)?;
+        Ok(message)
+    }
+
+    pub(crate) fn decode_with<T>(
+        &mut self,
+        wire: &Bytes,
+        parse: fn(&[u8]) -> Option<T>,
+    ) -> Result<Incoming<T>, WsError> {
         match wire.first().copied() {
+            Some(ws::common::SERVER_MSG_COMPRESSION_TAG_NONE) => Incoming::from_plain(&wire[1..], parse),
             Some(GZIP) => {
                 #[cfg(all(feature = "native-small-gzip", not(feature = "browser"), not(target_arch = "wasm32")))]
-                if let Some(result) = self.small_gzip.try_decode(wire) {
+                if let Some(result) = self.small_gzip.try_decode_with(wire, parse) {
                     return result;
                 }
-                self.decode_gzip(wire)
+                self.decode_gzip(wire).map(Incoming::Message)
             }
             #[cfg(not(target_arch = "wasm32"))]
             Some(tag @ (ZSTD | BROTLI)) if wire.len() <= TRANSACTION_LIMIT => {
-                if let Some(message) = self.try_transaction(tag, &wire[1..]) {
+                if let Some(message) = self.try_transaction(tag, &wire[1..], parse) {
                     return Ok(message);
                 }
-                WsConnection::parse_response(wire)
+                WsConnection::parse_response(wire).map(Incoming::Message)
             }
-            _ => WsConnection::parse_response(wire),
+            _ => WsConnection::parse_response(wire).map(Incoming::Message),
         }
     }
 
@@ -91,7 +122,7 @@ impl ConnectionDecoder {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_transaction(&mut self, tag: u8, data: &[u8]) -> Option<ServerMessage> {
+    fn try_transaction<T>(&mut self, tag: u8, data: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<Incoming<T>> {
         use zstd::zstd_safe;
         self.output.resize(TRANSACTION_LIMIT, 0);
         let n = match tag {
@@ -118,7 +149,7 @@ impl ConnectionDecoder {
         if plain.first() != Some(&4) {
             return None;
         }
-        spacetimedb_sats::bsatn::from_slice(plain).ok()
+        Incoming::from_plain(plain, parse).ok()
     }
 }
 
@@ -254,10 +285,13 @@ mod tests {
         let wire = |frame: &[u8]| Bytes::from([&[ws::common::SERVER_MSG_COMPRESSION_TAG_ZSTD][..], frame].concat());
         let tx = encode(&[4, 0, 0, 0, 0]);
         let tag = ws::common::SERVER_MSG_COMPRESSION_TAG_ZSTD;
-        assert!(decoder.try_transaction(tag, &tx).is_some());
+        assert!(decoder.try_transaction(tag, &tx, |_| None::<()>).is_some());
         let scratch = decoder.output.as_ptr();
         let mut bad_crc = tx.clone();
         *bad_crc.last_mut().unwrap() ^= 1;
+        assert!(decoder
+            .decode_with::<()>(&wire(&bad_crc), |_| panic!("unverified bytes"))
+            .is_err());
         let mut large = vec![0; 17 * 1024];
         large[0] = 4;
         let mut huge_window = tx.clone();
@@ -269,7 +303,7 @@ mod tests {
             [tx.as_slice(), &encode(&[])].concat(),
             huge_window,
         ] {
-            assert!(decoder.try_transaction(tag, &frame).is_none());
+            assert!(decoder.try_transaction(tag, &frame, |_| None::<()>).is_none());
             check_parity(&mut decoder, &wire(&frame));
             check_parity(&mut decoder, &wire(&tx));
         }
@@ -296,10 +330,14 @@ mod tests {
         let mut plain = vec![0; TRANSACTION_LIMIT];
         plain[..tx.len()].copy_from_slice(&tx);
         let full = compress(&plain);
-        assert!(decoder.try_transaction(BROTLI, &full[1..]).is_some());
+        assert!(decoder.try_transaction(BROTLI, &full[1..], |_| None::<()>).is_some());
         let scratch = decoder.output.as_ptr();
         let short = compress(&tx);
         let zstd = Bytes::from([&[ZSTD][..], &encode(&tx)].concat());
+        for wire in [&short, &zstd] {
+            let result = decoder.decode_with(wire, |plain| Some(plain.as_ptr())).unwrap();
+            assert!(matches!(result, Incoming::Transaction(ptr) if ptr == scratch));
+        }
         let mut extra = full.to_vec();
         extra.push(0);
         plain.push(0);

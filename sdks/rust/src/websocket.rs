@@ -63,6 +63,9 @@ use crate::compression::decompress_server_message;
 use crate::db_connection::debug_log;
 use crate::metrics::CLIENT_METRICS;
 
+#[cfg(all(feature = "parallel-frame-decoding", not(feature = "browser")))]
+mod burst;
+
 #[cfg(not(feature = "browser"))]
 type WebSocketError = tokio_websockets::Error;
 #[cfg(feature = "browser")]
@@ -151,6 +154,40 @@ async fn plaintext_transport_runs_the_sdk_message_loop() {
                 flate2::write::GzEncoder::new(vec![SERVER_MSG_COMPRESSION_TAG_GZIP], flate2::Compression::fast());
             encoder.write_all(&bsatn::to_vec(&initial).unwrap()).unwrap();
             sock.send(Message::binary(encoder.finish().unwrap())).await.unwrap();
+            // Cross batch boundaries with malformed frames, a large frame and
+            // a short gzip frame that expands beyond the worker's output limit.
+            for i in 0..500 {
+                if i == 195 {
+                    sock.feed(Message::binary(vec![255])).await.unwrap();
+                    sock.feed(Message::binary(vec![ws::common::SERVER_MSG_COMPRESSION_TAG_NONE]))
+                        .await
+                        .unwrap();
+                }
+                let len = match i {
+                    217 => 5000,
+                    333 => 32 * 1024,
+                    _ => 1,
+                };
+                let event = ServerMessage::InitialConnection(InitialConnection {
+                    identity: spacetimedb_lib::Identity::ZERO,
+                    connection_id: ConnectionId::ZERO,
+                    token: format!("{i}:{}", "a".repeat(len)).into(),
+                });
+                let plain = bsatn::to_vec(&event).unwrap();
+                let bytes = if i == 333 {
+                    let mut gzip = flate2::write::GzEncoder::new(
+                        vec![SERVER_MSG_COMPRESSION_TAG_GZIP],
+                        flate2::Compression::fast(),
+                    );
+                    gzip.write_all(&plain).unwrap();
+                    gzip.finish().unwrap()
+                } else {
+                    let mut bytes = vec![ws::common::SERVER_MSG_COMPRESSION_TAG_NONE];
+                    bytes.extend(plain);
+                    bytes
+                };
+                sock.feed(Message::binary(bytes)).await.unwrap();
+            }
             sock.send(Message::ping(Bytes::from_static(b"ping"))).await.unwrap();
             let (mut got_request, mut got_pong) = (false, false);
             while !(got_request && got_pong) {
@@ -194,6 +231,12 @@ async fn plaintext_transport_runs_the_sdk_message_loop() {
             incoming.next().await,
             Some(ServerMessage::InitialConnection(initial)) if &*initial.token == "test"
         ));
+        for i in 0..500 {
+            assert!(matches!(
+                incoming.next().await,
+                Some(ServerMessage::InitialConnection(initial)) if initial.token.starts_with(&format!("{i}:"))
+            ));
+        }
         server.await.unwrap();
         task.await.unwrap();
     })
@@ -629,9 +672,23 @@ impl WsConnection {
 
         let mut decoder = crate::compression::ConnectionDecoder::default();
         let mut outgoing_messages = Some(outgoing_messages);
+        #[cfg(feature = "parallel-frame-decoding")]
+        let mut burst = burst::Burst::default();
         loop {
+            // Never put batch delivery inside select: a concurrent send or
+            // heartbeat must not cancel delivery halfway through a batch.
+            #[cfg(feature = "parallel-frame-decoding")]
+            burst
+                .before_select(&mut self.sock, &incoming_messages, &mut decoder)
+                .await;
             tokio::select! {
-                incoming = self.sock.try_next() => match incoming {
+                incoming = async {
+                    #[cfg(feature = "parallel-frame-decoding")]
+                    if let Some(item) = burst.queued.take() {
+                        return item;
+                    }
+                    self.sock.try_next().await
+                } => match incoming {
                     Ok(None) => {
                         log::info!("Connection closed");
                         break;
@@ -650,6 +707,16 @@ impl WsConnection {
                         let bytes: Bytes = message.into_payload().into();
                         idle = false;
                         record_metrics(bytes.len());
+                        #[cfg(feature = "parallel-frame-decoding")]
+                        let bytes = if capture.is_none() && extra_logging.is_none() {
+                            let Some(single) = burst.try_batch(bytes, &mut self.sock, &record_metrics) else {
+                                continue;
+                            };
+                            burst.drain(&incoming_messages, &mut decoder).await;
+                            single
+                        } else {
+                            bytes
+                        };
                         match decoder.decode(&bytes) {
                             Err(e) => maybe_log_error!(
                                 &extra_logging,
@@ -738,6 +805,8 @@ impl WsConnection {
                 },
             }
         }
+        #[cfg(feature = "parallel-frame-decoding")]
+        burst.drain(&incoming_messages, &mut decoder).await;
     }
 
     #[cfg(not(feature = "browser"))]
